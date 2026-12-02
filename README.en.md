@@ -1,0 +1,51 @@
+# Codex Auto Continue
+
+[中文说明](README.md)
+
+Sends a "continue" prompt to a Codex thread at a scheduled time, using the official `codex exec resume` command. Meant for the case where Codex stops after hitting its 5-hour usage limit: pick the time when the limit resets, and the thread resumes on its own.
+
+**Windows only.**
+
+## Requirements
+
+- Windows 10 / 11
+- PowerShell 7 or later
+- The Codex desktop app, installed and signed in
+
+## Usage
+
+Double-click `打开界面.vbs` (the file name means "Open interface"):
+
+1. Select the thread to continue.
+2. Set the time.
+3. Click 「登记定时任务」 (Schedule task). You can close the window afterwards.
+
+The task is registered in Windows Task Scheduler and runs in the background with no window. Results are shown under 「运行记录」 (Run history) in the app; full logs are written to `logs\`.
+
+The default prompt is 「继续任务」, which means "continue the task".
+
+## Command line
+
+Run in PowerShell 7:
+
+| Action | Command |
+|---|---|
+| List threads | `.\Invoke-CodexContinue.ps1 -List` |
+| Schedule a run | `.\Invoke-CodexContinue.ps1 -Session "thread name" -At "04:30"` |
+| Run now | `.\Invoke-CodexContinue.ps1 -Session "thread name" -Now` |
+| List scheduled tasks | `.\Invoke-CodexContinue.ps1 -Tasks` |
+| Cancel a task | `.\Invoke-CodexContinue.ps1 -Cancel -TaskName <task name>` |
+| Pre-flight check (no quota used) | `.\Invoke-CodexContinue.ps1 -PreCheck -Session "thread name"` |
+| Show run history | `.\Invoke-CodexContinue.ps1 -Runs` |
+
+`-Session` accepts a thread ID or a thread name. Messages and labels inside the app are in Chinese.
+
+## Notes
+
+- **Quit the Codex desktop app completely before the scheduled time.** Otherwise the target thread is locked and nothing is sent.
+- The usage limit cannot be checked in advance. If the limit has not reset, the run fails and you need to schedule it again.
+- The PC must stay on and signed in. Each scheduled task deletes itself after it runs.
+
+## License
+
+[MIT](LICENSE)
