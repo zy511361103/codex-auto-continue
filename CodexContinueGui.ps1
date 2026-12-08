@@ -33,10 +33,27 @@ Add-Type -Namespace DpiAware -Name Native -MemberDefinition '[DllImport("user32.
 [void][DpiAware.Native]::SetProcessDpiAwarenessContext([IntPtr](-4))   # PER_MONITOR_AWARE_V2
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
+# 单实例：已经开着一个界面时，把已有窗口置前，本次退出
+if (-not $SmokeTest) {
+    $mutexCreated = $false
+    $script:SingleMutex = New-Object System.Threading.Mutex($true, 'Local\CodexContinueGui_SingleInstance', [ref]$mutexCreated)
+    if (-not $mutexCreated) {
+        $exist = Get-Process -Name pwsh -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq 'Codex 定时续跑' } | Select-Object -First 1
+        if ($exist) {
+            Add-Type -Namespace Fg -Name Win -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);'
+            [void][Fg.Win]::ShowWindow($exist.MainWindowHandle, 5)
+            [void][Fg.Win]::SetForegroundWindow($exist.MainWindowHandle)
+        }
+        exit 0
+    }
+}
+
 $script:ToolPath = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'Invoke-CodexContinue.ps1'
 $script:PwshExe = (Get-Process -Id $PID).Path
 $script:LogDir = Join-Path (Split-Path -Parent $script:ToolPath) 'logs'
 $script:AllRows = @()
+$script:OutBuffer = New-Object System.Text.StringBuilder
+$script:SettingsPath = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'gui-settings.json'
 $script:ModeMap = [ordered]@{
     '沿用会话上次权限（推荐）' = 'Inherit'
     '完全访问'                 = 'FullAccess'
@@ -73,13 +90,49 @@ function Invoke-Tool([string[]]$Arguments) {
     return [pscustomobject]@{ Out = $out; Err = $errTask.Result; Code = $p.ExitCode }
 }
 
+function Add-Output([string]$Text, $Color) {
+    # 输出先进内存缓冲；输出窗口开着时同步显示
+    if ($script:OutBuffer.Length -gt 300000) { [void]$script:OutBuffer.Remove(0, $script:OutBuffer.Length - 200000) }
+    [void]$script:OutBuffer.Append($Text)
+    if ($script:outBox -and $script:outBox.IsHandleCreated) {
+        $script:outBox.SelectionStart = $script:outBox.TextLength
+        $script:outBox.SelectionColor = $Color
+        $script:outBox.AppendText($Text)
+        $script:outBox.SelectionColor = $script:outBox.ForeColor
+        $script:outBox.ScrollToCaret()
+    }
+}
+
 function Note([string]$Text, [bool]$IsError = $false) {
     $line = '[{0}] {1}' -f (Get-Date -Format 'HH:mm:ss'), $Text
-    $script:txtStatus.SelectionStart = $script:txtStatus.TextLength
-    $script:txtStatus.SelectionColor = if ($IsError) { [Drawing.Color]::Firebrick } else { [Drawing.Color]::FromArgb(40, 40, 40) }
-    $script:txtStatus.AppendText($line + "`r`n")
-    $script:txtStatus.SelectionColor = $script:txtStatus.ForeColor
-    $script:txtStatus.ScrollToCaret()
+    $color = if ($IsError) { [Drawing.Color]::Firebrick } else { [Drawing.Color]::FromArgb(40, 40, 40) }
+    Add-Output ($line + "`r`n") $color
+}
+
+function Save-Settings {
+    try {
+        [pscustomobject]@{
+            Session = (Get-SelectedSessionId)
+            Mode    = $script:ModeMap[[string]$script:cboMode.SelectedItem]
+            Message = $script:txtMessage.Text
+        } | ConvertTo-Json | Set-Content -LiteralPath $script:SettingsPath -Encoding UTF8
+    } catch { }
+}
+
+function Restore-Settings {
+    try {
+        if (-not (Test-Path -LiteralPath $script:SettingsPath)) { return }
+        $s = Get-Content -LiteralPath $script:SettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($s.Message) { $script:txtMessage.Text = [string]$s.Message }
+        if ($s.Mode) {
+            foreach ($k in $script:ModeMap.Keys) { if ($script:ModeMap[$k] -eq $s.Mode) { $script:cboMode.SelectedItem = $k; break } }
+        }
+        if ($s.Session) {
+            for ($i = 0; $i -lt $script:cboSessions.Items.Count; $i++) {
+                if ($script:cboSessions.Items[$i].Id -eq $s.Session) { $script:cboSessions.SelectedIndex = $i; break }
+            }
+        }
+    } catch { }
 }
 
 # 仅冒烟测试时使用的执行轨迹记录
@@ -389,7 +442,7 @@ $script:font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
 $form = New-Object System.Windows.Forms.Form
 $script:form = $form
 $form.Text = 'Codex 定时续跑'
-$form.ClientSize = New-Object System.Drawing.Size(880, 772)
+$form.ClientSize = New-Object System.Drawing.Size(880, 672)
 $form.FormBorderStyle = 'FixedSingle'
 $form.MaximizeBox = $false
 $form.StartPosition = 'CenterScreen'
@@ -528,7 +581,7 @@ $btnLogs = New-Control ([System.Windows.Forms.Button]) 248 126 130 28 '打开日
 Style-Button $btnCancel; Style-Button $btnTasks; Style-Button $btnLogs
 
 # ---- 卡片 4：运行记录（上：结果列表；下：所选记录的日志） ----
-$card4 = New-Card 444 316
+$card4 = New-Card 444 216
 [void](New-Header $card4 12 10 '运行记录')
 [void](New-Hint $card4 96 12 420 '蓝=执行中  绿=已完成  红=未成功；双击用记事本打开')
 $btnPreCheck = New-Control ([System.Windows.Forms.Button]) 524 7 190 28 '运行前自检（不耗额度）' $card4
@@ -536,13 +589,11 @@ $btnRuns = New-Control ([System.Windows.Forms.Button]) 722 7 114 28 '刷新运�
 Style-Button $btnPreCheck; Style-Button $btnRuns
 $script:lvRuns = New-List $card4 12 42 824 128 @(
     @('开始时间', 110), @('会话', 200), @('状态', 90), @('原因', 420))
-$script:lblOutHead = New-Header $card4 12 180 '执行输出'
-$script:lblOutHint = New-Hint $card4 96 182 740 '单击上方一条记录，这里显示它的日志；「立即执行」时这里实时显示过程'
-$script:txtStatus = New-Control ([System.Windows.Forms.RichTextBox]) 12 204 824 100 '' $card4
-$script:txtStatus.ReadOnly = $true
-$script:txtStatus.BorderStyle = 'FixedSingle'
-$script:txtStatus.BackColor = [Drawing.Color]::FromArgb(250, 251, 252)
-$script:txtStatus.ForeColor = $script:clrText
+$btnDelRun = New-Control ([System.Windows.Forms.Button]) 12 178 110 28 '删除所选记录' $card4
+$btnClearRuns = New-Control ([System.Windows.Forms.Button]) 130 178 110 28 '清空记录' $card4
+$btnShowOut = New-Control ([System.Windows.Forms.Button]) 248 178 110 28 '显示输出' $card4
+Style-Button $btnDelRun; Style-Button $btnClearRuns; Style-Button $btnShowOut
+$script:lblRowHint = New-Hint $card4 366 182 470 '输出窗口：查看所选记录的日志或实时过程'
 
 # 按系统 DPI 等比放大整个布局（布局按 96 DPI 设计）：高缩放屏幕上清晰且大小合适
 $sysDpi = [DpiAware.Native]::GetDpiForSystem()
@@ -551,23 +602,49 @@ if ($sysDpi -gt 96) {
     $form.Scale((New-Object System.Drawing.SizeF($k, $k)))
 }
 
+# 输出窗口：平时隐藏；点「显示输出」或单击一条运行记录时打开
+$formOut = New-Object System.Windows.Forms.Form
+$formOut.Text = '执行输出'
+$formOut.ClientSize = New-Object System.Drawing.Size(860, 560)
+$formOut.StartPosition = 'CenterParent'
+$formOut.Font = $script:font
+$formOut.BackColor = [Drawing.Color]::White
+$formOut.Owner = $form
+$script:outBox = New-Object System.Windows.Forms.RichTextBox
+$script:outBox.Dock = 'Fill'
+$script:outBox.ReadOnly = $true
+$script:outBox.BorderStyle = 'None'
+$script:outBox.BackColor = [Drawing.Color]::FromArgb(250, 251, 252)
+$script:outBox.ForeColor = $script:clrText
+$formOut.Controls.Add($script:outBox)
+# 关闭只是隐藏：保留内容与窗口句柄，后续输出继续同步
+$formOut.Add_FormClosing({ $_.Cancel = $true; $formOut.Hide() })
+if ($sysDpi -gt 96) { $formOut.Scale((New-Object System.Drawing.SizeF($k, $k))) }
+
+function Show-OutputWindow {
+    if (-not $script:outBox.IsHandleCreated) { $script:outBox.Text = $script:OutBuffer.ToString() }
+    $formOut.Show()
+    $formOut.Activate()
+    $script:outBox.SelectionStart = $script:outBox.TextLength
+    $script:outBox.ScrollToCaret()
+}
+
 # ---------------------------------------------------------------- 事件
 function Fit-WorkingArea {
-    # 窗口超出屏幕可用区域时收缩底部两个框，并始终把窗口放进可用区域内（不被任务栏遮挡）
+    # 窗口超出屏幕可用区域时收缩运行记录列表，并始终把窗口放进可用区域内（不被任务栏遮挡）
     $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
     $over = $form.Height - ($wa.Height - 8)
     if ($over -gt 0) {
-        $over = [Math]::Min($over, 200)
-        $cutRuns = [Math]::Min(60, [int][Math]::Ceiling($over / 2))
-        $cutOut = [Math]::Min(($over - $cutRuns), ($script:txtStatus.Height - 30))
-        $over = $cutRuns + $cutOut
-        $script:lvRuns.Height -= $cutRuns
-        $script:lblOutHead.Top -= $cutRuns
-        $script:lblOutHint.Top -= $cutRuns
-        $script:txtStatus.Top -= $cutRuns
-        $script:txtStatus.Height -= $cutOut
-        $card4.Height -= $over
-        $form.ClientSize = New-Object System.Drawing.Size($form.ClientSize.Width, ($form.ClientSize.Height - $over))
+        $cut = [Math]::Min($over, ($script:lvRuns.Height - 60))
+        if ($cut -gt 0) {
+            $script:lvRuns.Height -= $cut
+            $btnDelRun.Top -= $cut
+            $btnClearRuns.Top -= $cut
+            $btnShowOut.Top -= $cut
+            $script:lblRowHint.Top -= $cut
+            $card4.Height -= $cut
+            $form.ClientSize = New-Object System.Drawing.Size($form.ClientSize.Width, ($form.ClientSize.Height - $cut))
+        }
     }
     $x = $wa.X + [Math]::Max(0, [int](($wa.Width - $form.Width) / 2))
     $y = $wa.Y + [Math]::Max(0, [int](($wa.Height - $form.Height) / 2))
@@ -593,6 +670,7 @@ $script:hSchedule = {
             Note ('已登记：{0} 向会话「{1}」发送「{2}」，时间 {3}。' -f $script:cboMode.Text, (Get-SelectedSessionName), $vals.Message, $vals.At)
             Note '执行前 5 分钟会自动关闭 Codex 桌面端（未发送的输入会丢失，正在运行的其他任务会被中断）。'
             Note '到点后自动执行，电脑需保持开机并登录；执行完任务自动删除，结果看下方运行记录。'
+            Save-Settings
             Update-TaskList
             # 登记完估算到点时能否发送，提前发现「到点却发不出去」的问题
             if (-not $SmokeTest) { $null = Show-PreCheck -ForScheduled }
@@ -650,14 +728,7 @@ function Update-NowTail {
         }
         $fresh = ''
         if ($script:nowReader) { $fresh = $script:nowReader.ReadToEnd() }
-        if ($fresh.Length -gt 0) {
-            if ($script:txtStatus.TextLength -gt 300000) { $script:txtStatus.Clear() }
-            $script:txtStatus.SelectionStart = $script:txtStatus.TextLength
-            $script:txtStatus.SelectionColor = [Drawing.Color]::DimGray
-            $script:txtStatus.AppendText($fresh)
-            $script:txtStatus.SelectionColor = $script:txtStatus.ForeColor
-            $script:txtStatus.ScrollToCaret()
-        }
+        if ($fresh.Length -gt 0) { Add-Output $fresh ([Drawing.Color]::DimGray) }
         if ($script:nowProc.HasExited) {
             $script:timerNow.Stop()
             if ($script:nowReader) { $script:nowReader.Dispose(); $script:nowReader = $null }
@@ -751,12 +822,40 @@ $btnRuns.Add_Click({
     } finally { $script:form.UseWaitCursor = $false }
 })
 $btnPreCheck.Add_Click({ Show-PreCheck })
+$btnShowOut.Add_Click({ Show-OutputWindow })
+$btnDelRun.Add_Click({
+    if ($script:lvRuns.SelectedItems.Count -eq 0) { Note '请先在运行记录里选中一条。' $true; return }
+    $log = [string]$script:lvRuns.SelectedItems[0].Tag
+    $ans = [System.Windows.Forms.MessageBox]::Show(('删除这条运行记录及其日志文件？' + "`n" + $log), '删除记录', 'YesNo', 'Question', 'Button2')
+    if ($ans -ne 'Yes') { return }
+    foreach ($p in @($log, ($log -replace '\.log$', '.last-message.txt'))) {
+        if ($p -and (Test-Path -LiteralPath $p)) { Remove-Item -LiteralPath $p -Force }
+    }
+    Note ('已删除记录：' + [IO.Path]::GetFileName($log))
+    $null = Update-RunStatus
+    Update-TaskList
+})
+$btnClearRuns.Add_Click({
+    $files = @(Get-ChildItem -LiteralPath $script:LogDir -File -Filter '*.log' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^\d{8}-\d{6}_[0-9a-f]{8}\.log$' })
+    if ($files.Count -eq 0) { Note '没有可清空的运行记录。'; return }
+    $ans = [System.Windows.Forms.MessageBox]::Show(('清空全部 {0} 条运行记录及其日志、回复文件？此操作不可恢复。' -f $files.Count), '清空记录', 'YesNo', 'Warning', 'Button2')
+    if ($ans -ne 'Yes') { return }
+    foreach ($f in $files) {
+        Remove-Item -LiteralPath $f.FullName -Force
+        $last = $f.FullName -replace '\.log$', '.last-message.txt'
+        if (Test-Path -LiteralPath $last) { Remove-Item -LiteralPath $last -Force }
+    }
+    Note ('已清空 {0} 条运行记录。' -f $files.Count)
+    $null = Update-RunStatus
+    Update-TaskList
+})
 $script:lvRuns.Add_DoubleClick({
     if ($script:lvRuns.SelectedItems.Count -eq 0) { return }
     $log = [string]$script:lvRuns.SelectedItems[0].Tag
     if ($log -and (Test-Path -LiteralPath $log)) { Start-Process -FilePath 'notepad.exe' -ArgumentList ('"{0}"' -f $log) }
 })
-# 单击一条运行记录：下方「执行输出」显示它的日志内容
+# 单击一条运行记录：在输出窗口中显示它的日志内容
 $script:suppressRunSel = $false
 $script:lvRuns.Add_SelectedIndexChanged({
     if ($script:suppressRunSel) { return }
@@ -768,13 +867,11 @@ $script:lvRuns.Add_SelectedIndexChanged({
         if ($fs.Length -gt 200KB) { [void]$fs.Seek(-200KB, [IO.SeekOrigin]::End) }
         $sr = New-Object System.IO.StreamReader($fs, [Text.Encoding]::UTF8)
         $text = $sr.ReadToEnd(); $sr.Dispose(); $fs.Dispose()
-        $script:txtStatus.Clear()
-        Note ('查看日志：' + $log)
-        $script:txtStatus.SelectionStart = $script:txtStatus.TextLength
-        $script:txtStatus.SelectionColor = $script:clrSub
-        $script:txtStatus.AppendText($text.TrimEnd() + "`r`n")
-        $script:txtStatus.SelectionColor = $script:txtStatus.ForeColor
-        $script:txtStatus.ScrollToCaret()
+        [void]$script:OutBuffer.Clear()
+        if ($script:outBox.IsHandleCreated) { $script:outBox.Clear() }
+        Add-Output ('查看日志：' + $log + "`r`n") ([Drawing.Color]::FromArgb(40, 40, 40))
+        Add-Output ($text.TrimEnd() + "`r`n") $script:clrSub
+        Show-OutputWindow
     } catch { Note ('读取日志出错：' + $_.Exception.Message) $true }
 })
 Trace '按钮「运行前自检」「刷新运行状态」已绑定'
@@ -788,6 +885,7 @@ $form.Add_Shown({
     Note '已就绪：选中会话，设置时间和权限，然后点「登记定时任务」。'
     $script:smokeStep = '读取会话列表'
     Refresh-Sessions
+    Restore-Settings
     $script:smokeStep = '读取任务列表'
     Update-TaskList
     $script:smokeStep = '读取运行记录'
@@ -868,7 +966,7 @@ if ($SmokeTest) {
                 [System.Windows.Forms.Application]::DoEvents()
                 $script:timerNow.Stop()
                 $script:smokeTailDone = ($null -eq $script:nowProc)
-                $script:smokeTailText = $script:txtStatus.Text.Contains('body line 中文输出') -and $script:txtStatus.Text.Contains('这是最后一条回复')
+                $script:smokeTailText = $script:OutBuffer.ToString().Contains('body line 中文输出') -and $script:OutBuffer.ToString().Contains('这是最后一条回复')
             } catch { Note ('冒烟测试后台跟踪出错：' + $_.Exception.Message) $true; $script:smokeTailDone = $false; $script:smokeTailText = $false }
             # 实测「自动刷新」计时器：模拟一次在跑状态，等它触发一次；新逻辑下有待执行任务时计时器会慢速常开
             $script:smokeStep = '运行记录自动刷新'
@@ -888,7 +986,7 @@ if ($SmokeTest) {
             try {
                 if ($script:lvRuns.Items.Count -gt 0) {
                     $script:lvRuns.Items[0].Selected = $true
-                    $script:smokeLogView = $script:txtStatus.Text.Contains('查看日志：')
+                    $script:smokeLogView = $script:OutBuffer.ToString().Contains('查看日志：')
                 }
             } catch { Note ('冒烟测试查看日志环节出错：' + $_.Exception.Message) $true }
             $bmp = New-Object System.Drawing.Bitmap($form.Width, $form.Height)
@@ -925,6 +1023,7 @@ Add-Type -Namespace CodexContinue -Name Win -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
 '@
+$form.Add_FormClosing({ if (-not $SmokeTest) { Save-Settings } })
 $form.Add_Shown({
     if (-not $SmokeTest) { Fit-WorkingArea }
     [void][CodexContinue.Win]::ShowWindow($form.Handle, 5)

@@ -405,6 +405,19 @@ function Invoke-PreCheck($sess, [switch]$AssumeDesktopClosed) {
 }
 
 # ---------------------------------------------------------------- 执行续跑
+function Send-Notification([string]$Title, [string]$Body) {
+    # 通过隐藏子进程发 Windows 通知；失败不影响续跑结果
+    try {
+        $vbs = Join-Path $PSScriptRoot 'run-hidden.vbs'
+        $notify = Join-Path $PSScriptRoot 'Show-Notification.ps1'
+        if (-not ((Test-Path -LiteralPath $vbs) -and (Test-Path -LiteralPath $notify))) { return }
+        $safeTitle = $Title.Replace('"', "'")
+        $safeBody = $Body.Replace('"', "'")
+        $args = @('//B', $vbs, (Resolve-Pwsh), '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $notify, '-Title', $safeTitle, '-Body', $safeBody)
+        Start-Process -FilePath 'wscript.exe' -ArgumentList $args | Out-Null
+    } catch { }
+}
+
 function Invoke-Resume($sess, $ctx, [string]$Msg, [string]$RequestedMode, [string]$LogBase, [bool]$Visible) {
     $exe = Resolve-CodexExe
     $modeInfo = Resolve-Mode $RequestedMode $ctx
@@ -477,6 +490,16 @@ function Invoke-Resume($sess, $ctx, [string]$Msg, [string]$RequestedMode, [strin
         Say ('最后一条回复已保存到：{0}' -f $lastFile) 'Green'
     }
     Say ('完整日志：{0}' -f $log) 'Green'
+    # 结束通知：界面没开着也能知道结果
+    $span = '{0:hh\:mm\:ss}' -f $elapsed
+    if ($code -eq 0) {
+        Send-Notification 'Codex 续跑完成' ('会话「{0}」正常结束，耗时 {1}。回复与日志已保存。' -f $sess.Name, $span)
+    } elseif ($code -eq 3) {
+        Send-Notification 'Codex 续跑未发送' ('会话「{0}」运行前自检未通过，没有发送。原因见日志。' -f $sess.Name)
+    } else {
+        $why = Get-RunFailureReason ([IO.File]::ReadAllText($log))
+        Send-Notification 'Codex 续跑失败' ('会话「{0}」：{1}（耗时 {2}）' -f $sess.Name, $why, $span)
+    }
     return $code
 }
 
