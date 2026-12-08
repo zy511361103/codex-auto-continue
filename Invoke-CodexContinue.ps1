@@ -99,6 +99,8 @@ param(
     [switch]$Runs,
     [Parameter(ParameterSetName = 'Runs')]
     [switch]$RunsJson,
+    [switch]$Quota,
+    [switch]$QuotaJson,
     [ValidateSet('Inherit', 'FullAccess', 'WorkspaceWrite', 'ReadOnly')]
     [string]$Mode = 'Inherit',
     [string]$Message = '继续任务',
@@ -963,6 +965,51 @@ function Invoke-Runner {
     exit 0
 }
 
+# ---------------------------------------------------------------- 限额快照
+function Get-QuotaSnapshot {
+    # 服务端每轮都会把 rate_limits 快照写进会话记录（token_count 事件）。
+    # 取最近活动的 10 个记录文件里各自最后一条快照中时间戳最新的那条。
+    $dir = Join-Path $env:USERPROFILE '.codex\sessions'
+    if (-not (Test-Path -LiteralPath $dir)) { return $null }
+    $files = @(Get-ChildItem -LiteralPath $dir -Recurse -Filter 'rollout-*.jsonl' -File -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 10)
+    $best = $null
+    foreach ($f in $files) {
+        try {
+            $fs = New-Object IO.FileStream($f.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+            if ($fs.Length -gt 512KB) { [void]$fs.Seek(-512KB, [IO.SeekOrigin]::End) }
+            $sr = New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8)
+            $text = $sr.ReadToEnd(); $sr.Dispose(); $fs.Dispose()
+            $idx = $text.LastIndexOf('"rate_limits"')
+            if ($idx -lt 0) { continue }
+            $start = $text.LastIndexOf("`n", $idx)
+            if ($start -lt 0) { $start = 0 } else { $start += 1 }
+            $end = $text.IndexOf("`n", $idx)
+            if ($end -lt 0) { $end = $text.Length }
+            $obj = $text.Substring($start, $end - $start).Trim() | ConvertFrom-Json
+            if (-not $obj.payload.rate_limits) { continue }
+            $ts = [datetime]$obj.timestamp
+            # rollout 的 timestamp 是 UTC（带 Z），统一转本地时间
+            if ($ts.Kind -eq [DateTimeKind]::Utc) { $ts = $ts.ToLocalTime() }
+            elseif ($ts.Kind -eq [DateTimeKind]::Unspecified) { $ts = [DateTime]::SpecifyKind($ts, [DateTimeKind]::Utc).ToLocalTime() }
+            if ($null -eq $best -or $ts -gt $best.快照时间) {
+                $rl = $obj.payload.rate_limits
+                $best = [pscustomobject]@{
+                    快照时间     = $ts
+                    来源         = $f.Name
+                    已用百分比   = $rl.primary.used_percent
+                    窗口分钟     = $rl.primary.window_minutes
+                    重置epoch    = $rl.primary.resets_at
+                    周已用百分比 = $rl.secondary.used_percent
+                    周重置epoch  = $rl.secondary.resets_at
+                    达到限额     = (($null -ne $rl.rate_limit_reached_type) -or ($rl.primary.used_percent -ge 100))
+                }
+            }
+        } catch { continue }
+    }
+    return $best
+}
+
 function Invoke-Ping {
     New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
     $log = Join-Path $LogDir ('selftest_{0}.log' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
@@ -1011,6 +1058,31 @@ try {
             }) -Compress -Depth 4
         } else { Show-PreCheck $sess $pre }
         if (-not $pre.Passed) { exit 2 }
+    }
+    elseif ($Quota -or $QuotaJson) {
+        $q = Get-QuotaSnapshot
+        if ($null -eq $q) { Say '本机会话记录里没有限额快照（最近没有 Codex 活动）。' 'Yellow'; exit 2 }
+        $reset = [DateTimeOffset]::FromUnixTimeSeconds([long]$q.重置epoch).LocalDateTime
+        $weekReset = [DateTimeOffset]::FromUnixTimeSeconds([long]$q.周重置epoch).LocalDateTime
+        if ($QuotaJson) {
+            ConvertTo-Json -InputObject ([pscustomobject]@{
+                快照时间     = $q.快照时间.ToString('yyyy-MM-dd HH:mm:ss')
+                来源         = $q.来源
+                已用百分比   = $q.已用百分比
+                窗口分钟     = $q.窗口分钟
+                重置时间     = $reset.ToString('yyyy-MM-dd HH:mm:ss')
+                重置epoch    = [long]$q.重置epoch
+                周已用百分比 = $q.周已用百分比
+                周重置时间   = $weekReset.ToString('yyyy-MM-dd HH:mm:ss')
+                达到限额     = [bool]$q.达到限额
+            }) -Compress -Depth 3
+        } else {
+            Say ('限额快照（{0}，来源 {1}）' -f $q.快照时间.ToString('yyyy-MM-dd HH:mm:ss'), $q.来源) 'Cyan'
+            Say ('  5 小时窗口：已用 {0}%，重置时间 {1}' -f $q.已用百分比, $reset.ToString('yyyy-MM-dd HH:mm:ss'))
+            Say ('  周窗口    ：已用 {0}%，重置时间 {1}' -f $q.周已用百分比, $weekReset.ToString('yyyy-MM-dd HH:mm:ss'))
+            Say ('  达到限额  ：{0}' -f $(if ($q.达到限额) { '是' } else { '否' }))
+            Say '说明：快照来自最近一次 Codex 活动；在本窗口内用到限额时，恢复时间就是上面的重置时间。'
+        }
     }
     elseif ($Runs -or $RunsJson) {
         if ($RunsJson) { ConvertTo-Json -InputObject @(Get-RunRows) -Compress -Depth 3 } else { Show-Runs }
