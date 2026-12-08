@@ -20,7 +20,7 @@ Double-click `打开界面.vbs` (the file name means "Open interface"):
 2. Set the time.
 3. Click 「登记定时任务」 (Schedule task). You can close the window afterwards.
 
-The task is registered in Windows Task Scheduler and runs in the background with no window. Threads opened in the desktop app stay locked by it, so the **Codex desktop app is closed automatically 5 minutes before the run**. Results are shown under 「运行记录」 (Run history) in the app; full logs are written to `logs\`.
+The task is registered in Windows Task Scheduler and runs in the background with no window. Threads opened in the desktop app stay locked by it, so the **Codex desktop app is closed automatically 5 minutes before the run**. The task list shows live progress (Waiting → Running → Finished); after a run the task is removed automatically while its result stays in the list and under 「运行记录」 (Run history). Full logs are written to `logs\`.
 
 The default prompt is 「继续任务」, which means "continue the task".
 

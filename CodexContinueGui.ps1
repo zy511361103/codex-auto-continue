@@ -126,23 +126,107 @@ function Refresh-Sessions {
     } finally { $script:form.UseWaitCursor = $false }
 }
 
+function Get-RunStartTime([string]$LogPath) {
+    # 日志文件名以 yyyyMMdd-HHmmss 开头，据此取执行的开始时间
+    $n = [IO.Path]::GetFileNameWithoutExtension($LogPath)
+    $d = [datetime]::MinValue
+    if ($n.Length -ge 15) {
+        [void][datetime]::TryParseExact($n.Substring(0, 15), 'yyyyMMdd-HHmmss', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$d)
+    }
+    return $d
+}
+
+function Get-ProgressText([string]$RunState) {
+    # 把运行记录的状态换成任务进度用语
+    switch ($RunState) {
+        '已完成'     { return '执行完成' }
+        '运行中'     { return '执行中' }
+        '未通过自检' { return '未发送' }
+        '失败'       { return '执行失败' }
+        '已中断'     { return '已中断' }
+        default      { return $RunState }
+    }
+}
+
+function Get-ProgressColor([string]$Progress) {
+    switch ($Progress) {
+        '执行中'   { return [Drawing.Color]::RoyalBlue }
+        '执行完成' { return [Drawing.Color]::ForestGreen }
+        '等待中'   { return [Drawing.Color]::FromArgb(40, 40, 40) }
+        '已触发'   { return [Drawing.Color]::DimGray }
+        default    { return [Drawing.Color]::Firebrick }
+    }
+}
+
 function Update-TaskList {
     if (-not $script:lvTasks) { return }
+    # 任务 + 运行记录合并成进度显示：等待中 → 执行中 → 执行完成
+    $tasks = @()
+    $r = Invoke-Tool @('-TasksJson')
+    if ($r.Code -eq 0 -and $r.Out.Trim()) { $tasks = @($r.Out | ConvertFrom-Json) }
+    $runs = @()
+    $r2 = Invoke-Tool @('-RunsJson')
+    if ($r2.Code -eq 0 -and $r2.Out.Trim()) { $runs = @($r2.Out | ConvertFrom-Json) }
+    $now = Get-Date
     $script:lvTasks.BeginUpdate()
     try {
+        $keep = @($script:lvTasks.SelectedItems | ForEach-Object { [string]$_.Tag })
         $script:lvTasks.Items.Clear()
-        $r = Invoke-Tool @('-TasksJson')
-        if ($r.Code -eq 0 -and $r.Out.Trim()) {
-            foreach ($t in @($r.Out | ConvertFrom-Json)) {
-                $item = New-Object System.Windows.Forms.ListViewItem([string]$t.任务名)
-                [void]$item.SubItems.Add([string]$t.状态)
-                [void]$item.SubItems.Add([string]$t.触发时间)
-                [void]$item.SubItems.Add([string]$t.说明)
-                $item.Tag = [string]$t.任务名
-                [void]$script:lvTasks.Items.Add($item)
+        $usedLogs = @()
+        foreach ($t in $tasks) {
+            $name = [string]$t.任务名
+            $progress = '等待中'
+            $note = [string]$t.说明
+            $trigger = [datetime]::MinValue
+            [void][datetime]::TryParseExact([string]$t.触发时间, 'yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$trigger)
+            if ($name -match '_([0-9a-f]{8})$') {
+                $id8 = $Matches[1]
+                # 找这次任务对应的运行记录：同一会话，且开始时间不早于触发时间
+                $run = @($runs | Where-Object {
+                    ([IO.Path]::GetFileName([string]$_.日志) -match ('_' + $id8 + '\.log$')) -and
+                    ($trigger -eq [datetime]::MinValue -or (Get-RunStartTime ([string]$_.日志)) -ge $trigger.AddMinutes(-1))
+                }) | Select-Object -First 1
+                if ($run) {
+                    $usedLogs += [string]$run.日志
+                    $progress = Get-ProgressText ([string]$run.状态)
+                    $note = [string]$run.原因
+                } elseif ($trigger -ne [datetime]::MinValue -and $now -ge $trigger) {
+                    $progress = '执行中'
+                    $note = '已到触发时间，正在启动（日志尚未生成）'
+                }
+            } elseif ($name -match '_SelfTest_' -and $trigger -ne [datetime]::MinValue -and $now -ge $trigger) {
+                $progress = '已触发'
             }
+            $item = New-Object System.Windows.Forms.ListViewItem($name)
+            [void]$item.SubItems.Add($progress)
+            [void]$item.SubItems.Add([string]$t.触发时间)
+            [void]$item.SubItems.Add($note)
+            $item.ForeColor = Get-ProgressColor $progress
+            $item.Tag = $name
+            if ($keep -contains $name) { $item.Selected = $true }
+            [void]$script:lvTasks.Items.Add($item)
+        }
+        # 执行完的任务会被自动删除：把今天的执行结果留在列表里，方便看到「执行完成」
+        $today = $now.Date
+        $extra = 0
+        foreach ($x in $runs) {
+            if ($extra -ge 3) { break }
+            $log = [string]$x.日志
+            if ($usedLogs -contains $log) { continue }
+            $start = Get-RunStartTime $log
+            if ($start -lt $today) { continue }
+            $progress = Get-ProgressText ([string]$x.状态)
+            $item = New-Object System.Windows.Forms.ListViewItem(([string]$x.会话 + '（执行记录）'))
+            [void]$item.SubItems.Add($progress)
+            [void]$item.SubItems.Add([string]$x.开始时间)
+            [void]$item.SubItems.Add([string]$x.原因)
+            $item.ForeColor = Get-ProgressColor $progress
+            $item.Tag = ''   # 任务已删除，这一行不可取消
+            [void]$script:lvTasks.Items.Add($item)
+            $extra++
         }
     } finally { $script:lvTasks.EndUpdate() }
+    Sync-RunTimer
 }
 
 function Set-QuickTime([int]$Minutes) {
@@ -270,10 +354,16 @@ function Update-RunStatus {
 }
 
 function Sync-RunTimer {
-    # 只在有任务在跑时才定时刷新，平时不占资源
+    # 有任务在跑时 8 秒刷新一次；只有待执行任务时 30 秒慢速刷新（盯等待中→执行中→执行完成的变化）；都没有就停
     if ($SmokeTest) { return }
     $busy = $script:anyRunning -or ($script:nowProc -and -not $script:nowProc.HasExited)
-    if ($busy) { $script:timerRuns.Start() } else { $script:timerRuns.Stop() }
+    $pending = $false
+    if ($script:lvTasks) {
+        $pending = @($script:lvTasks.Items | Where-Object { $_.Tag -and $_.SubItems[1].Text -in '等待中', '执行中' }).Count -gt 0
+    }
+    if ($busy) { $script:timerRuns.Interval = 8000; $script:timerRuns.Start() }
+    elseif ($pending) { $script:timerRuns.Interval = 30000; $script:timerRuns.Start() }
+    else { $script:timerRuns.Stop() }
 }
 
 # ---------------------------------------------------------------- 界面
@@ -344,7 +434,7 @@ $btnNow = New-Control ([System.Windows.Forms.Button]) 268 286 130 40 '立即执�
 $btnSelfTest = New-Control ([System.Windows.Forms.Button]) 408 286 190 40 '定时触发测试'
 
 # 任务区
-[void](New-Control ([System.Windows.Forms.Label]) 16 334 600 20 '待执行任务（执行前 5 分钟自动关闭桌面端；执行完自动删除）')
+[void](New-Control ([System.Windows.Forms.Label]) 16 334 700 20 '任务与进度（等待中 → 执行中 → 执行完成；执行前 5 分钟自动关闭桌面端，执行完任务自动删除）')
 $script:lvTasks = New-Object System.Windows.Forms.ListView
 $script:lvTasks.Location = New-Object System.Drawing.Point(16, 354)
 $script:lvTasks.Size = New-Object System.Drawing.Size(752, 92)
@@ -529,6 +619,7 @@ $btnTasks.Add_Click({
 $btnCancel.Add_Click({
     if ($script:lvTasks.SelectedItems.Count -eq 0) { Note '请先在任务列表里选中一个任务。' $true; return }
     $name = [string]$script:lvTasks.SelectedItems[0].Tag
+    if (-not $name) { Note '这一行是执行记录，任务已自动删除，没有可取消的任务。'; return }
     try {
         $r = Invoke-Tool @('-Cancel', '-TaskName', $name)
         if ($r.Code -ne 0) { Note ('取消失败：' + ($r.Out + $r.Err).Trim()) $true }
@@ -554,7 +645,10 @@ $script:timerRuns.Interval = 8000
 $script:timerRuns.Add_Tick({
     $script:timerRuns.Stop()
     if ($SmokeTest) { $script:smokeTickSeen = $true }
-    try { if ($script:anyRunning) { $null = Update-RunStatus } } catch { }
+    try {
+        if ($script:anyRunning) { $null = Update-RunStatus }
+        Update-TaskList
+    } catch { }
 })
 $btnRuns.Add_Click({
     $script:form.UseWaitCursor = $true
@@ -623,7 +717,8 @@ if ($SmokeTest) {
                 foreach ($n in $script:smokeTasks) { $null = Invoke-Tool @('-Cancel', '-TaskName', $n) }
                 $script:smokeStep = '刷新任务列表'
                 Update-TaskList
-                Note ('冒烟测试：登记了 {0} 个任务，已全部取消，剩余 {1} 个（测试前已有的 {2} 个任务未动）。' -f $script:smokeRegistered, $script:lvTasks.Items.Count, $script:smokeKept)
+                $tagged = @($script:lvTasks.Items | Where-Object { $_.Tag }).Count
+                Note ('冒烟测试：登记了 {0} 个任务，已全部取消，剩余 {1} 个（测试前已有的 {2} 个任务未动）。' -f $script:smokeRegistered, $tagged, $script:smokeKept)
             } catch { Note ('冒烟测试登记环节出错：' + $_.Exception.Message) $true; $script:smokeRegistered = -1 }
             # 实测「运行前自检」按钮逻辑：不调用 Codex、不消耗额度，只记录结果数量
             $script:smokeStep = '运行前自检'
@@ -661,16 +756,17 @@ if ($SmokeTest) {
                 $script:smokeTailDone = ($null -eq $script:nowProc)
                 $script:smokeTailText = $script:txtStatus.Text.Contains('body line 中文输出') -and $script:txtStatus.Text.Contains('这是最后一条回复')
             } catch { Note ('冒烟测试后台跟踪出错：' + $_.Exception.Message) $true; $script:smokeTailDone = $false; $script:smokeTailText = $false }
-            # 实测「有任务在跑时自动刷新运行记录」的计时器：模拟一次在跑状态，等它触发一次并自行停止
+            # 实测「自动刷新」计时器：模拟一次在跑状态，等它触发一次；新逻辑下有待执行任务时计时器会慢速常开
             $script:smokeStep = '运行记录自动刷新'
             $script:smokeTickSeen = $false
             try {
                 $script:anyRunning = $true
                 $script:timerRuns.Start()
                 $deadline = (Get-Date).AddSeconds(10)
-                while ($script:timerRuns.Enabled -and (Get-Date) -lt $deadline) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 150 }
+                while (-not $script:smokeTickSeen -and (Get-Date) -lt $deadline) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 150 }
                 [System.Windows.Forms.Application]::DoEvents()
                 $script:anyRunning = $false
+                $script:timerRuns.Stop()
             } catch { Note ('冒烟测试自动刷新出错：' + $_.Exception.Message) $true }
             $bmp = New-Object System.Drawing.Bitmap($form.Width, $form.Height)
             $form.DrawToBitmap($bmp, (New-Object System.Drawing.Rectangle(0, 0, $form.Width, $form.Height)))
@@ -678,10 +774,12 @@ if ($SmokeTest) {
             $bmp.Dispose()
         } catch { Write-Output ('截图失败：' + $_.Exception.Message) }
         $script:smokeDone = $true
-        $diag = '会话数={0} | 任务数={1} | 时间控件 Value={2} | Text={3} | 登记={4} | 剩余任务={5} | 后台跟踪结束识别={6} | 输出与回复已显示={7} | 测试前已有任务={8} | 列表剩余={9} | 自检项数={10} | 自检通过={11} | 运行记录行数={12}' -f $script:lvSessions.Items.Count, $script:lvTasks.Items.Count,
-            $script:dtpTime.Value.ToString('HH:mm:ss'), $script:dtpTime.Text, $script:smokeRegistered, $script:lvTasks.Items.Count, $script:smokeTailDone, $script:smokeTailText, $script:smokeKept, $script:lvTasks.Items.Count,
+        $taggedNow = @($script:lvTasks.Items | Where-Object { $_.Tag }).Count
+        $diag = '会话数={0} | 任务数={1} | 时间控件 Value={2} | Text={3} | 登记={4} | 剩余任务={5} | 后台跟踪结束识别={6} | 输出与回复已显示={7} | 测试前已有任务={8} | 列表剩余={9} | 自检项数={10} | 自检通过={11} | 运行记录行数={12}' -f $script:lvSessions.Items.Count, $taggedNow,
+            $script:dtpTime.Value.ToString('HH:mm:ss'), $script:dtpTime.Text, $script:smokeRegistered, $taggedNow, $script:smokeTailDone, $script:smokeTailText, $script:smokeKept, $taggedNow,
             $script:smokePreCount, $script:smokePrePassed, $script:smokeRunRows
-        $diag += ' | 自动刷新已触发={0} | 触发后计时器已停={1}' -f $script:smokeTickSeen, (-not $script:timerRuns.Enabled)
+        $progTexts = @($script:lvTasks.Items | ForEach-Object { $_.SubItems[1].Text }) -join '/'
+        $diag += ' | 自动刷新已触发={0} | 触发后计时器已停={1} | 进度列={2}' -f $script:smokeTickSeen, (-not $script:timerRuns.Enabled), $progTexts
         Set-Content -LiteralPath ($script:smokeShot + '.txt') -Value $diag -Encoding UTF8
         $form.Close()
     })
