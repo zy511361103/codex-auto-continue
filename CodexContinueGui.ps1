@@ -86,27 +86,41 @@ function Trace([string]$Text) {
     }
 }
 
+# 下拉框里的会话项：显示「名称（最近活动）」，选中后按 Id 取用
+class CodexSessionItem {
+    [string]$Id
+    [string]$Name
+    [string]$Activity
+    [string] ToString() { return ('{0}（{1}）' -f $this.Name, $this.Activity) }
+}
+
 function Get-SelectedSessionId {
-    if ($script:lvSessions.SelectedItems.Count -eq 0) { return $null }
-    return [string]$script:lvSessions.SelectedItems[0].Tag
+    if (-not $script:cboSessions -or $script:cboSessions.SelectedIndex -lt 0) { return $null }
+    return [string]$script:cboSessions.SelectedItem.Id
 }
 
 function Update-SessionList {
-    if (-not $script:lvSessions) { return }
+    if (-not $script:cboSessions) { return }
     $q = $script:txtSearch.Text.Trim()
-    $script:lvSessions.BeginUpdate()
+    $keep = Get-SelectedSessionId
+    $script:cboSessions.BeginUpdate()
     try {
-        $script:lvSessions.Items.Clear()
+        $script:cboSessions.Items.Clear()
         foreach ($r in $script:AllRows) {
             if ($q -and $r.名称.IndexOf($q, [StringComparison]::OrdinalIgnoreCase) -lt 0 -and $r.ID.IndexOf($q, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
-            $item = New-Object System.Windows.Forms.ListViewItem([string]$r.名称)
-            [void]$item.SubItems.Add([string]$r.ID)
-            [void]$item.SubItems.Add([string]$r.最近活动)
-            $item.Tag = [string]$r.ID
-            [void]$script:lvSessions.Items.Add($item)
+            [void]$script:cboSessions.Items.Add([CodexSessionItem]@{ Id = [string]$r.ID; Name = [string]$r.名称; Activity = [string]$r.最近活动 })
         }
-    } finally { $script:lvSessions.EndUpdate() }
-    $script:lblCount.Text = '共 {0} 个会话（按最近活动排序）' -f $script:lvSessions.Items.Count
+    } finally { $script:cboSessions.EndUpdate() }
+    # 刷新或过滤后尽量保持原来选中的会话；找不到就选第一个
+    $idx = -1
+    if ($keep) {
+        for ($i = 0; $i -lt $script:cboSessions.Items.Count; $i++) {
+            if ($script:cboSessions.Items[$i].Id -eq $keep) { $idx = $i; break }
+        }
+    }
+    if ($idx -lt 0 -and $script:cboSessions.Items.Count -gt 0) { $idx = 0 }
+    $script:cboSessions.SelectedIndex = $idx
+    $script:lblCount.Text = '共 {0} 个会话' -f $script:cboSessions.Items.Count
 }
 
 function Refresh-Sessions {
@@ -266,8 +280,8 @@ function Get-FormInputs([bool]$RequireTime) {
 }
 
 function Get-SelectedSessionName {
-    if ($script:lvSessions.SelectedItems.Count -eq 0) { return '' }
-    return $script:lvSessions.SelectedItems[0].Text
+    if (-not $script:cboSessions -or $script:cboSessions.SelectedIndex -lt 0) { return '' }
+    return [string]$script:cboSessions.SelectedItem.Name
 }
 
 # ---------------------------------------------------------------- 运行前自检与运行记录
@@ -317,6 +331,7 @@ function Update-RunStatus {
         elseif ($r.Code -ne 0) { Note ('读取运行记录失败：' + ($r.Out + $r.Err).Trim()) $true }
     } catch { Note ('读取运行记录出错：' + $_.Exception.Message) $true }
     $running = $false
+    $script:suppressRunSel = $true   # 刷新列表时不触发「查看日志」
     $script:lvRuns.BeginUpdate()
     try {
         $keep = @($script:lvRuns.SelectedItems | ForEach-Object { [string]$_.Tag })
@@ -335,7 +350,7 @@ function Update-RunStatus {
             if ($keep -contains $item.Tag) { $item.Selected = $true }
             [void]$script:lvRuns.Items.Add($item)
         }
-    } finally { $script:lvRuns.EndUpdate() }
+    } finally { $script:lvRuns.EndUpdate(); $script:suppressRunSel = $false }
     $script:anyRunning = $running
     # 上一轮还在跑、这一轮不在跑了：提示运行完成及结果
     $nowKeys = @($rows | Where-Object { [string]$_.状态 -eq '运行中' } | ForEach-Object { [string]$_.日志 })
@@ -453,20 +468,21 @@ function New-List($Parent, [int]$X, [int]$Y, [int]$W, [int]$H, $Columns) {
     return $lv
 }
 
-# ---- 卡片 1：会话 ----
-$card1 = New-Card 12 204
+# ---- 卡片 1：会话（搜索 + 下拉选择） ----
+$card1 = New-Card 12 84
 [void](New-Header $card1 12 12 '会话')
 $script:txtSearch = New-Control ([System.Windows.Forms.TextBox]) 66 8 560 26 '' $card1
 $script:txtSearch.PlaceholderText = '搜索会话名称或 ID'
 $btnRefresh = New-Control ([System.Windows.Forms.Button]) 636 7 200 28 '刷新会话列表' $card1
 Style-Button $btnRefresh
-$script:lvSessions = New-List $card1 12 44 824 128 @(
-    @('会话名称', 430), @('会话 ID', 250), @('最近活动', 140))
-$script:lblCount = New-Control ([System.Windows.Forms.Label]) 12 176 600 18 '' $card1
+$script:cboSessions = New-Control ([System.Windows.Forms.ComboBox]) 66 44 560 28 '' $card1
+$script:cboSessions.DropDownStyle = 'DropDownList'
+$script:cboSessions.FlatStyle = 'Flat'
+$script:lblCount = New-Control ([System.Windows.Forms.Label]) 636 48 200 18 '' $card1
 $script:lblCount.ForeColor = $script:clrSub
 
 # ---- 卡片 2：执行设置 ----
-$card2 = New-Card 228 150
+$card2 = New-Card 108 150
 [void](New-Header $card2 12 10 '执行设置')
 [void](New-Control ([System.Windows.Forms.Label]) 12 42 40 20 '时间' $card2)
 $script:dtpTime = New-Control ([System.Windows.Forms.DateTimePicker]) 56 38 180 26 '' $card2
@@ -496,7 +512,7 @@ Style-Button $btnNow; Style-Button $btnSelfTest
 [void](New-Hint $card2 524 116 312 '到点自动执行，电脑需保持开机并登录')
 
 # ---- 卡片 3：任务与进度 ----
-$card3 = New-Card 390 162
+$card3 = New-Card 270 162
 [void](New-Header $card3 12 10 '任务与进度')
 [void](New-Hint $card3 116 12 720 '等待中 → 执行中 → 执行完成；执行前 5 分钟自动关闭桌面端，执行完任务自动删除')
 $script:lvTasks = New-List $card3 12 36 824 84 @(
@@ -506,16 +522,18 @@ $btnTasks = New-Control ([System.Windows.Forms.Button]) 150 126 90 28 '刷新任
 $btnLogs = New-Control ([System.Windows.Forms.Button]) 248 126 130 28 '打开日志目录' $card3
 Style-Button $btnCancel; Style-Button $btnTasks; Style-Button $btnLogs
 
-# ---- 卡片 4：运行记录与输出 ----
-$card4 = New-Card 564 196
+# ---- 卡片 4：运行记录（上：结果列表；下：所选记录的日志） ----
+$card4 = New-Card 444 316
 [void](New-Header $card4 12 10 '运行记录')
-[void](New-Hint $card4 96 12 420 '蓝=执行中  绿=已完成  红=未成功；双击一行打开日志')
+[void](New-Hint $card4 96 12 420 '蓝=执行中  绿=已完成  红=未成功；双击用记事本打开')
 $btnPreCheck = New-Control ([System.Windows.Forms.Button]) 524 7 190 28 '运行前自检（不耗额度）' $card4
 $btnRuns = New-Control ([System.Windows.Forms.Button]) 722 7 114 28 '刷新运行状态' $card4
 Style-Button $btnPreCheck; Style-Button $btnRuns
-$script:lvRuns = New-List $card4 12 42 824 72 @(
+$script:lvRuns = New-List $card4 12 42 824 128 @(
     @('开始时间', 110), @('会话', 200), @('状态', 90), @('原因', 420))
-$script:txtStatus = New-Control ([System.Windows.Forms.RichTextBox]) 12 122 824 62 '' $card4
+[void](New-Header $card4 12 180 '执行输出')
+[void](New-Hint $card4 96 182 740 '单击上方一条记录，这里显示它的日志；「立即执行」时这里实时显示过程')
+$script:txtStatus = New-Control ([System.Windows.Forms.RichTextBox]) 12 204 824 100 '' $card4
 $script:txtStatus.ReadOnly = $true
 $script:txtStatus.BorderStyle = 'FixedSingle'
 $script:txtStatus.BackColor = [Drawing.Color]::FromArgb(250, 251, 252)
@@ -704,6 +722,27 @@ $script:lvRuns.Add_DoubleClick({
     $log = [string]$script:lvRuns.SelectedItems[0].Tag
     if ($log -and (Test-Path -LiteralPath $log)) { Start-Process -FilePath 'notepad.exe' -ArgumentList ('"{0}"' -f $log) }
 })
+# 单击一条运行记录：下方「执行输出」显示它的日志内容
+$script:suppressRunSel = $false
+$script:lvRuns.Add_SelectedIndexChanged({
+    if ($script:suppressRunSel) { return }
+    if ($script:lvRuns.SelectedItems.Count -eq 0) { return }
+    $log = [string]$script:lvRuns.SelectedItems[0].Tag
+    if (-not $log -or -not (Test-Path -LiteralPath $log)) { return }
+    try {
+        $fs = New-Object System.IO.FileStream($log, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        if ($fs.Length -gt 200KB) { [void]$fs.Seek(-200KB, [IO.SeekOrigin]::End) }
+        $sr = New-Object System.IO.StreamReader($fs, [Text.Encoding]::UTF8)
+        $text = $sr.ReadToEnd(); $sr.Dispose(); $fs.Dispose()
+        $script:txtStatus.Clear()
+        Note ('查看日志：' + $log)
+        $script:txtStatus.SelectionStart = $script:txtStatus.TextLength
+        $script:txtStatus.SelectionColor = $script:clrSub
+        $script:txtStatus.AppendText($text.TrimEnd() + "`r`n")
+        $script:txtStatus.SelectionColor = $script:txtStatus.ForeColor
+        $script:txtStatus.ScrollToCaret()
+    } catch { Note ('读取日志出错：' + $_.Exception.Message) $true }
+})
 Trace '按钮「运行前自检」「刷新运行状态」已绑定'
 
 # ---------------------------------------------------------------- 启动
@@ -734,7 +773,7 @@ if ($SmokeTest) {
     $timer.Add_Tick({
         $timer.Stop()
         try {
-            if ($script:lvSessions.Items.Count -gt 0) { $script:lvSessions.Items[0].Selected = $true }
+            if ($script:cboSessions.Items.Count -gt 0) { $script:cboSessions.SelectedIndex = 0 }
             Note '这是界面冒烟测试的输出，用来确认中文显示正常。'
             # 实测「登记定时任务」按钮逻辑：登记一个 30 分钟后的任务，确认后立即取消，不会真的执行
             # 只取消本次测试新登记的任务。测试前先记下已有任务，那些是用户自己的，绝不能动
@@ -766,7 +805,7 @@ if ($SmokeTest) {
             $script:smokePreCount = -1
             $script:smokePrePassed = '未执行'
             try {
-                if ($script:lvSessions.Items.Count -gt 0) { $script:lvSessions.Items[0].Selected = $true }
+                if ($script:cboSessions.Items.Count -gt 0) { $script:cboSessions.SelectedIndex = 0 }
                 $pre = Show-PreCheck
                 if ($pre) { $script:smokePreCount = @($pre.检查项).Count; $script:smokePrePassed = [string]$pre.通过 }
             } catch { Note ('冒烟测试自检环节出错：' + $_.Exception.Message) $true }
@@ -809,6 +848,15 @@ if ($SmokeTest) {
                 $script:anyRunning = $false
                 $script:timerRuns.Stop()
             } catch { Note ('冒烟测试自动刷新出错：' + $_.Exception.Message) $true }
+            # 实测「单击运行记录查看日志」：选中第一条记录，下方输出应显示日志内容
+            $script:smokeStep = '查看日志联动'
+            $script:smokeLogView = $false
+            try {
+                if ($script:lvRuns.Items.Count -gt 0) {
+                    $script:lvRuns.Items[0].Selected = $true
+                    $script:smokeLogView = $script:txtStatus.Text.Contains('查看日志：')
+                }
+            } catch { Note ('冒烟测试查看日志环节出错：' + $_.Exception.Message) $true }
             $bmp = New-Object System.Drawing.Bitmap($form.Width, $form.Height)
             $form.DrawToBitmap($bmp, (New-Object System.Drawing.Rectangle(0, 0, $form.Width, $form.Height)))
             $bmp.Save($script:smokeShot, [Drawing.Imaging.ImageFormat]::Png)
@@ -816,11 +864,11 @@ if ($SmokeTest) {
         } catch { Write-Output ('截图失败：' + $_.Exception.Message) }
         $script:smokeDone = $true
         $taggedNow = @($script:lvTasks.Items | Where-Object { $_.Tag }).Count
-        $diag = '会话数={0} | 任务数={1} | 时间控件 Value={2} | Text={3} | 登记={4} | 剩余任务={5} | 后台跟踪结束识别={6} | 输出与回复已显示={7} | 测试前已有任务={8} | 列表剩余={9} | 自检项数={10} | 自检通过={11} | 运行记录行数={12}' -f $script:lvSessions.Items.Count, $taggedNow,
+        $diag = '会话数={0} | 任务数={1} | 时间控件 Value={2} | Text={3} | 登记={4} | 剩余任务={5} | 后台跟踪结束识别={6} | 输出与回复已显示={7} | 测试前已有任务={8} | 列表剩余={9} | 自检项数={10} | 自检通过={11} | 运行记录行数={12}' -f $script:cboSessions.Items.Count, $taggedNow,
             $script:dtpTime.Value.ToString('HH:mm:ss'), $script:dtpTime.Text, $script:smokeRegistered, $taggedNow, $script:smokeTailDone, $script:smokeTailText, $script:smokeKept, $taggedNow,
             $script:smokePreCount, $script:smokePrePassed, $script:smokeRunRows
         $progTexts = @($script:lvTasks.Items | ForEach-Object { $_.SubItems[1].Text }) -join '/'
-        $diag += ' | 自动刷新已触发={0} | 触发后计时器已停={1} | 进度列={2}' -f $script:smokeTickSeen, (-not $script:timerRuns.Enabled), $progTexts
+        $diag += ' | 自动刷新已触发={0} | 触发后计时器已停={1} | 进度列={2} | 单击看日志={3}' -f $script:smokeTickSeen, (-not $script:timerRuns.Enabled), $progTexts, $script:smokeLogView
         Set-Content -LiteralPath ($script:smokeShot + '.txt') -Value $diag -Encoding UTF8
         $form.Close()
     })
