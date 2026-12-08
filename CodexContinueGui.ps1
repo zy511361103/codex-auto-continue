@@ -28,6 +28,9 @@ trap {
 }
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+# 声明 DPI 感知：否则在高缩放屏幕（如 125%）上窗口会被系统虚拟拉伸，导致内容溢出、被任务栏遮挡且发虚
+Add-Type -Namespace DpiAware -Name Native -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value); [DllImport("user32.dll")] public static extern int GetDpiForSystem();'
+[void][DpiAware.Native]::SetProcessDpiAwarenessContext([IntPtr](-4))   # PER_MONITOR_AWARE_V2
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
 $script:ToolPath = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'Invoke-CodexContinue.ps1'
@@ -390,6 +393,7 @@ $form.ClientSize = New-Object System.Drawing.Size(880, 772)
 $form.FormBorderStyle = 'FixedSingle'
 $form.MaximizeBox = $false
 $form.StartPosition = 'CenterScreen'
+$form.AutoScaleMode = 'None'
 $form.Font = $script:font
 # 配色：浅灰底 + 白色卡片 + 蓝色主按钮
 $script:clrBg     = [Drawing.Color]::FromArgb(243, 244, 246)
@@ -421,6 +425,7 @@ function New-Card([int]$Y, [int]$H) {
 
 function New-Header($Parent, [int]$X, [int]$Y, [string]$Text) {
     $l = New-Control ([System.Windows.Forms.Label]) $X $Y 110 20 $Text $Parent
+    $l.AutoSize = $true   # 宽度随文字，避免盖住右侧的说明文字
     $l.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5, [Drawing.FontStyle]::Bold)
     $l.ForeColor = $script:clrText
     return $l
@@ -531,15 +536,44 @@ $btnRuns = New-Control ([System.Windows.Forms.Button]) 722 7 114 28 '刷新运�
 Style-Button $btnPreCheck; Style-Button $btnRuns
 $script:lvRuns = New-List $card4 12 42 824 128 @(
     @('开始时间', 110), @('会话', 200), @('状态', 90), @('原因', 420))
-[void](New-Header $card4 12 180 '执行输出')
-[void](New-Hint $card4 96 182 740 '单击上方一条记录，这里显示它的日志；「立即执行」时这里实时显示过程')
+$script:lblOutHead = New-Header $card4 12 180 '执行输出'
+$script:lblOutHint = New-Hint $card4 96 182 740 '单击上方一条记录，这里显示它的日志；「立即执行」时这里实时显示过程'
 $script:txtStatus = New-Control ([System.Windows.Forms.RichTextBox]) 12 204 824 100 '' $card4
 $script:txtStatus.ReadOnly = $true
 $script:txtStatus.BorderStyle = 'FixedSingle'
 $script:txtStatus.BackColor = [Drawing.Color]::FromArgb(250, 251, 252)
 $script:txtStatus.ForeColor = $script:clrText
 
+# 按系统 DPI 等比放大整个布局（布局按 96 DPI 设计）：高缩放屏幕上清晰且大小合适
+$sysDpi = [DpiAware.Native]::GetDpiForSystem()
+if ($sysDpi -gt 96) {
+    $k = $sysDpi / 96.0
+    $form.Scale((New-Object System.Drawing.SizeF($k, $k)))
+}
+
 # ---------------------------------------------------------------- 事件
+function Fit-WorkingArea {
+    # 窗口超出屏幕可用区域时收缩底部两个框，并始终把窗口放进可用区域内（不被任务栏遮挡）
+    $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+    $over = $form.Height - ($wa.Height - 8)
+    if ($over -gt 0) {
+        $over = [Math]::Min($over, 200)
+        $cutRuns = [Math]::Min(60, [int][Math]::Ceiling($over / 2))
+        $cutOut = [Math]::Min(($over - $cutRuns), ($script:txtStatus.Height - 30))
+        $over = $cutRuns + $cutOut
+        $script:lvRuns.Height -= $cutRuns
+        $script:lblOutHead.Top -= $cutRuns
+        $script:lblOutHint.Top -= $cutRuns
+        $script:txtStatus.Top -= $cutRuns
+        $script:txtStatus.Height -= $cutOut
+        $card4.Height -= $over
+        $form.ClientSize = New-Object System.Drawing.Size($form.ClientSize.Width, ($form.ClientSize.Height - $over))
+    }
+    $x = $wa.X + [Math]::Max(0, [int](($wa.Width - $form.Width) / 2))
+    $y = $wa.Y + [Math]::Max(0, [int](($wa.Height - $form.Height) / 2))
+    $form.Location = New-Object System.Drawing.Point($x, $y)
+}
+
 $script:txtSearch.Add_TextChanged({ Update-SessionList })
 $script:dtpTime.Add_ValueChanged({ Update-SpanLabel })
 $btnRefresh.Add_Click({ Refresh-Sessions })
@@ -892,6 +926,7 @@ Add-Type -Namespace CodexContinue -Name Win -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
 '@
 $form.Add_Shown({
+    if (-not $SmokeTest) { Fit-WorkingArea }
     [void][CodexContinue.Win]::ShowWindow($form.Handle, 5)
     $form.Activate()
     [void][CodexContinue.Win]::SetForegroundWindow($form.Handle)
