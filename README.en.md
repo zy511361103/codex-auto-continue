@@ -17,7 +17,7 @@ Sends a "continue" prompt to a Codex thread at a scheduled time, using the offic
 Double-click `打开界面.vbs` (the file name means "Open interface"):
 
 1. Select the thread to continue from the drop-down (the search box filters it).
-2. Set the time. 「限额恢复时间」 (Limit reset time) fills in the reset time of the current 5-hour limit window (+1 minute buffer), read from the rate-limit snapshot left by the most recent local Codex activity; the +30 min / +1 h / +5 h shortcuts are also available.
+2. Set the time. 「限额恢复时间」 (Limit reset time) fills in the reset time of the current 5-hour limit window (+5 minute buffer), read from the rate-limit snapshot left by the most recent local Codex activity; the +30 min / +1 h / +5 h shortcuts are also available.
 3. Click 「登记定时任务」 (Schedule task). You can close the window afterwards.
 
 The task is registered in Windows Task Scheduler and runs in the background with no window. Threads opened in the desktop app stay locked by it, so the **Codex desktop app is closed automatically 5 minutes before the run**. The task list shows live progress (Waiting → Running → Finished); after a run the task is removed automatically while its result stays in the list and under 「运行记录」 (Run history). Full logs are written to `logs\`. A Windows notification is sent when a run ends (finished / failed / not sent), so you know the result even with the window closed. Click a run-history row or 「显示输出」 (Show output) to view logs and live output in the output window; rows can be deleted individually or cleared. The interface is single-instance and remembers the last thread, permission mode and prompt.

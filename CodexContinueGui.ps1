@@ -672,8 +672,8 @@ $btnQuota.Add_Click({
             Note ('快照里的重置时间（{0}）已经过去，快照较旧（{1}）。先在桌面端活动一下刷新快照，再点本按钮。' -f $reset.ToString('MM-dd HH:mm'), $q.快照时间) $true
             return
         }
-        $script:dtpTime.Value = $reset.AddMinutes(1)
-        Note ('已填入限额恢复时间：{0}（窗口重置 {1} + 1 分钟缓冲）。' -f $script:dtpTime.Value.ToString('yyyy-MM-dd HH:mm'), $reset.ToString('MM-dd HH:mm:ss'))
+        $script:dtpTime.Value = $reset.AddMinutes(5)
+        Note ('已填入限额恢复时间：{0}（窗口重置 {1} + 5 分钟缓冲）。' -f $script:dtpTime.Value.ToString('yyyy-MM-dd HH:mm'), $reset.ToString('MM-dd HH:mm:ss'))
         Note ('快照时间 {0}：5 小时窗口已用 {1}%，周窗口已用 {2}%。' -f $q.快照时间, $q.已用百分比, $q.周已用百分比)
         if (-not $q.达到限额) { Note '当前尚未达到限额；若在本窗口内用到限额，恢复时间就是上面这个重置时刻。' }
     } catch { Note ('读取限额快照出错：' + $_.Exception.Message) $true }
