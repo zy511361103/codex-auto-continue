@@ -371,114 +371,155 @@ $script:font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
 $form = New-Object System.Windows.Forms.Form
 $script:form = $form
 $form.Text = 'Codex 定时续跑'
-$form.ClientSize = New-Object System.Drawing.Size(784, 768)
+$form.ClientSize = New-Object System.Drawing.Size(880, 772)
 $form.FormBorderStyle = 'FixedSingle'
 $form.MaximizeBox = $false
 $form.StartPosition = 'CenterScreen'
 $form.Font = $script:font
-$form.BackColor = [Drawing.Color]::White
+# 配色：浅灰底 + 白色卡片 + 蓝色主按钮
+$script:clrBg     = [Drawing.Color]::FromArgb(243, 244, 246)
+$script:clrBorder = [Drawing.Color]::FromArgb(226, 229, 233)
+$script:clrText   = [Drawing.Color]::FromArgb(31, 41, 55)
+$script:clrSub    = [Drawing.Color]::FromArgb(107, 114, 128)
+$script:clrAccent = [Drawing.Color]::FromArgb(37, 99, 235)
+$script:penBorder = New-Object System.Drawing.Pen($script:clrBorder)
+$form.BackColor = $script:clrBg
 
-function New-Control([type]$Type, [int]$X, [int]$Y, [int]$W, [int]$H, [string]$Text = '') {
+function New-Control([type]$Type, [int]$X, [int]$Y, [int]$W, [int]$H, [string]$Text = '', $Parent = $null) {
     $c = New-Object $Type
     $c.Location = New-Object System.Drawing.Point($X, $Y)
     $c.Size = New-Object System.Drawing.Size($W, $H)
     $c.Text = $Text
-    $form.Controls.Add($c)
+    if ($Parent) { $Parent.Controls.Add($c) } else { $form.Controls.Add($c) }
     return $c
 }
 
-# 会话区
-[void](New-Control ([System.Windows.Forms.Label]) 16 15 50 20 '搜索')
-$script:txtSearch = New-Control ([System.Windows.Forms.TextBox]) 70 11 520 26
-$btnRefresh = New-Control ([System.Windows.Forms.Button]) 600 10 168 30 '刷新会话列表'
+function New-Card([int]$Y, [int]$H) {
+    $p = New-Object System.Windows.Forms.Panel
+    $p.Location = New-Object System.Drawing.Point(16, $Y)
+    $p.Size = New-Object System.Drawing.Size(848, $H)
+    $p.BackColor = [Drawing.Color]::White
+    $p.Add_Paint({ param($s, $e) $e.Graphics.DrawRectangle($script:penBorder, 0, 0, $s.Width - 1, $s.Height - 1) })
+    $form.Controls.Add($p)
+    return $p
+}
 
-$script:lvSessions = New-Object System.Windows.Forms.ListView
-$script:lvSessions.Location = New-Object System.Drawing.Point(16, 44)
-$script:lvSessions.Size = New-Object System.Drawing.Size(752, 140)
-$script:lvSessions.View = 'Details'
-$script:lvSessions.FullRowSelect = $true
-$script:lvSessions.HideSelection = $false
-$script:lvSessions.MultiSelect = $false
-$script:lvSessions.BorderStyle = 'FixedSingle'
-[void]$script:lvSessions.Columns.Add('会话名称', 420)
-[void]$script:lvSessions.Columns.Add('会话 ID', 232)
-[void]$script:lvSessions.Columns.Add('最近活动', 96)
-$form.Controls.Add($script:lvSessions)
+function New-Header($Parent, [int]$X, [int]$Y, [string]$Text) {
+    $l = New-Control ([System.Windows.Forms.Label]) $X $Y 110 20 $Text $Parent
+    $l.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5, [Drawing.FontStyle]::Bold)
+    $l.ForeColor = $script:clrText
+    return $l
+}
 
-$script:lblCount = New-Control ([System.Windows.Forms.Label]) 16 190 400 20 ''
-$script:lblCount.ForeColor = [Drawing.Color]::DimGray
+function New-Hint($Parent, [int]$X, [int]$Y, [int]$W, [string]$Text) {
+    $l = New-Control ([System.Windows.Forms.Label]) $X $Y $W 18 $Text $Parent
+    $l.ForeColor = $script:clrSub
+    return $l
+}
 
-# 设置区
-[void](New-Control ([System.Windows.Forms.Label]) 16 220 70 20 '执行时间')
-$script:dtpTime = New-Control ([System.Windows.Forms.DateTimePicker]) 88 216 190 26
+function Style-Button($b, [switch]$Primary) {
+    $b.FlatStyle = 'Flat'
+    $b.FlatAppearance.BorderSize = 1
+    $b.Cursor = [System.Windows.Forms.Cursors]::Hand
+    if ($Primary) {
+        $b.BackColor = $script:clrAccent
+        $b.ForeColor = [Drawing.Color]::White
+        $b.FlatAppearance.BorderColor = $script:clrAccent
+        $b.FlatAppearance.MouseOverBackColor = [Drawing.Color]::FromArgb(30, 80, 216)
+        $b.FlatAppearance.MouseDownBackColor = [Drawing.Color]::FromArgb(26, 69, 192)
+        $b.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5, [Drawing.FontStyle]::Bold)
+    } else {
+        $b.BackColor = [Drawing.Color]::White
+        $b.ForeColor = [Drawing.Color]::FromArgb(55, 65, 81)
+        $b.FlatAppearance.BorderColor = [Drawing.Color]::FromArgb(209, 213, 219)
+        $b.FlatAppearance.MouseOverBackColor = [Drawing.Color]::FromArgb(243, 244, 246)
+        $b.FlatAppearance.MouseDownBackColor = [Drawing.Color]::FromArgb(233, 235, 239)
+    }
+}
+
+function New-List($Parent, [int]$X, [int]$Y, [int]$W, [int]$H, $Columns) {
+    $lv = New-Object System.Windows.Forms.ListView
+    $lv.Location = New-Object System.Drawing.Point($X, $Y)
+    $lv.Size = New-Object System.Drawing.Size($W, $H)
+    $lv.View = 'Details'
+    $lv.FullRowSelect = $true
+    $lv.HideSelection = $false
+    $lv.MultiSelect = $false
+    $lv.BorderStyle = 'FixedSingle'
+    $lv.HeaderStyle = 'Nonclickable'
+    $lv.BackColor = [Drawing.Color]::White
+    foreach ($c in $Columns) { [void]$lv.Columns.Add([string]$c[0], [int]$c[1]) }
+    $Parent.Controls.Add($lv)
+    return $lv
+}
+
+# ---- 卡片 1：会话 ----
+$card1 = New-Card 12 204
+[void](New-Header $card1 12 12 '会话')
+$script:txtSearch = New-Control ([System.Windows.Forms.TextBox]) 66 8 560 26 '' $card1
+$script:txtSearch.PlaceholderText = '搜索会话名称或 ID'
+$btnRefresh = New-Control ([System.Windows.Forms.Button]) 636 7 200 28 '刷新会话列表' $card1
+Style-Button $btnRefresh
+$script:lvSessions = New-List $card1 12 44 824 128 @(
+    @('会话名称', 430), @('会话 ID', 250), @('最近活动', 140))
+$script:lblCount = New-Control ([System.Windows.Forms.Label]) 12 176 600 18 '' $card1
+$script:lblCount.ForeColor = $script:clrSub
+
+# ---- 卡片 2：执行设置 ----
+$card2 = New-Card 228 150
+[void](New-Header $card2 12 10 '执行设置')
+[void](New-Control ([System.Windows.Forms.Label]) 12 42 40 20 '时间' $card2)
+$script:dtpTime = New-Control ([System.Windows.Forms.DateTimePicker]) 56 38 180 26 '' $card2
 $script:dtpTime.Format = 'Custom'
 $script:dtpTime.CustomFormat = 'yyyy-MM-dd HH:mm'
 $script:dtpTime.ShowUpDown = $true
-$btn30 = New-Control ([System.Windows.Forms.Button]) 290 215 78 28 '+30 分钟'
-$btn1h = New-Control ([System.Windows.Forms.Button]) 374 215 78 28 '+1 小时'
-$btn5h = New-Control ([System.Windows.Forms.Button]) 458 215 78 28 '+5 小时'
-$script:lblSpan = New-Control ([System.Windows.Forms.Label]) 545 220 223 20 ''
+$btn30 = New-Control ([System.Windows.Forms.Button]) 244 37 86 28 '+30 分钟' $card2
+$btn1h = New-Control ([System.Windows.Forms.Button]) 336 37 86 28 '+1 小时' $card2
+$btn5h = New-Control ([System.Windows.Forms.Button]) 428 37 86 28 '+5 小时' $card2
+Style-Button $btn30; Style-Button $btn1h; Style-Button $btn5h
+$script:lblSpan = New-Control ([System.Windows.Forms.Label]) 524 42 312 20 '' $card2
 
-[void](New-Control ([System.Windows.Forms.Label]) 16 252 70 20 '权限')
-$script:cboMode = New-Control ([System.Windows.Forms.ComboBox]) 88 248 220 26
+[void](New-Control ([System.Windows.Forms.Label]) 12 78 40 20 '权限' $card2)
+$script:cboMode = New-Control ([System.Windows.Forms.ComboBox]) 56 74 220 26 '' $card2
 $script:cboMode.DropDownStyle = 'DropDownList'
+$script:cboMode.FlatStyle = 'Flat'
 foreach ($k in $script:ModeMap.Keys) { [void]$script:cboMode.Items.Add($k) }
 $script:cboMode.SelectedIndex = 0
+[void](New-Control ([System.Windows.Forms.Label]) 288 78 50 20 '提示词' $card2)
+$script:txtMessage = New-Control ([System.Windows.Forms.TextBox]) 340 74 496 26 '继续任务' $card2
 
-[void](New-Control ([System.Windows.Forms.Label]) 320 252 55 20 '提示词')
-$script:txtMessage = New-Control ([System.Windows.Forms.TextBox]) 380 248 388 26 '继续任务'
+$btnSchedule = New-Control ([System.Windows.Forms.Button]) 56 108 180 34 '登记定时任务' $card2
+Style-Button $btnSchedule -Primary
+$btnNow = New-Control ([System.Windows.Forms.Button]) 244 108 110 34 '立即执行' $card2
+$btnSelfTest = New-Control ([System.Windows.Forms.Button]) 362 108 150 34 '定时触发测试' $card2
+Style-Button $btnNow; Style-Button $btnSelfTest
+[void](New-Hint $card2 524 116 312 '到点自动执行，电脑需保持开机并登录')
 
-$btnSchedule = New-Control ([System.Windows.Forms.Button]) 88 286 170 40 '登记定时任务'
-$btnSchedule.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10, [Drawing.FontStyle]::Bold)
-$btnNow = New-Control ([System.Windows.Forms.Button]) 268 286 130 40 '立即执行'
-$btnSelfTest = New-Control ([System.Windows.Forms.Button]) 408 286 190 40 '定时触发测试'
+# ---- 卡片 3：任务与进度 ----
+$card3 = New-Card 390 162
+[void](New-Header $card3 12 10 '任务与进度')
+[void](New-Hint $card3 116 12 720 '等待中 → 执行中 → 执行完成；执行前 5 分钟自动关闭桌面端，执行完任务自动删除')
+$script:lvTasks = New-List $card3 12 36 824 84 @(
+    @('任务名', 300), @('状态', 90), @('触发时间', 140), @('说明', 290))
+$btnCancel = New-Control ([System.Windows.Forms.Button]) 12 126 130 28 '取消所选任务' $card3
+$btnTasks = New-Control ([System.Windows.Forms.Button]) 150 126 90 28 '刷新任务' $card3
+$btnLogs = New-Control ([System.Windows.Forms.Button]) 248 126 130 28 '打开日志目录' $card3
+Style-Button $btnCancel; Style-Button $btnTasks; Style-Button $btnLogs
 
-# 任务区
-[void](New-Control ([System.Windows.Forms.Label]) 16 334 700 20 '任务与进度（等待中 → 执行中 → 执行完成；执行前 5 分钟自动关闭桌面端，执行完任务自动删除）')
-$script:lvTasks = New-Object System.Windows.Forms.ListView
-$script:lvTasks.Location = New-Object System.Drawing.Point(16, 354)
-$script:lvTasks.Size = New-Object System.Drawing.Size(752, 92)
-$script:lvTasks.View = 'Details'
-$script:lvTasks.FullRowSelect = $true
-$script:lvTasks.HideSelection = $false
-$script:lvTasks.MultiSelect = $false
-$script:lvTasks.BorderStyle = 'FixedSingle'
-[void]$script:lvTasks.Columns.Add('任务名', 250)
-[void]$script:lvTasks.Columns.Add('状态', 80)
-[void]$script:lvTasks.Columns.Add('触发时间', 130)
-[void]$script:lvTasks.Columns.Add('说明', 280)
-$form.Controls.Add($script:lvTasks)
-
-$btnCancel = New-Control ([System.Windows.Forms.Button]) 16 454 150 30 '取消所选任务'
-$btnTasks = New-Control ([System.Windows.Forms.Button]) 174 454 90 30 '刷新任务'
-$btnLogs = New-Control ([System.Windows.Forms.Button]) 272 454 150 30 '打开日志目录'
-
-# 运行记录区
-[void](New-Control ([System.Windows.Forms.Label]) 16 492 600 18 '运行记录（最近的执行及结果；蓝色=运行中，绿色=已完成，红色=未成功。双击一行可打开日志）')
-$script:lvRuns = New-Object System.Windows.Forms.ListView
-$script:lvRuns.Location = New-Object System.Drawing.Point(16, 512)
-$script:lvRuns.Size = New-Object System.Drawing.Size(752, 96)
-$script:lvRuns.View = 'Details'
-$script:lvRuns.FullRowSelect = $true
-$script:lvRuns.HideSelection = $false
-$script:lvRuns.MultiSelect = $false
-$script:lvRuns.BorderStyle = 'FixedSingle'
-[void]$script:lvRuns.Columns.Add('开始时间', 110)
-[void]$script:lvRuns.Columns.Add('会话', 180)
-[void]$script:lvRuns.Columns.Add('状态', 90)
-[void]$script:lvRuns.Columns.Add('原因', 340)
-$form.Controls.Add($script:lvRuns)
-
-$btnPreCheck = New-Control ([System.Windows.Forms.Button]) 16 616 200 30 '运行前自检（不耗额度）'
-$btnRuns = New-Control ([System.Windows.Forms.Button]) 222 616 130 30 '刷新运行状态'
-
-# 输出区
-[void](New-Control ([System.Windows.Forms.Label]) 16 654 200 18 '运行信息')
-$script:txtStatus = New-Control ([System.Windows.Forms.RichTextBox]) 16 674 752 78
+# ---- 卡片 4：运行记录与输出 ----
+$card4 = New-Card 564 196
+[void](New-Header $card4 12 10 '运行记录')
+[void](New-Hint $card4 96 12 420 '蓝=执行中  绿=已完成  红=未成功；双击一行打开日志')
+$btnPreCheck = New-Control ([System.Windows.Forms.Button]) 524 7 190 28 '运行前自检（不耗额度）' $card4
+$btnRuns = New-Control ([System.Windows.Forms.Button]) 722 7 114 28 '刷新运行状态' $card4
+Style-Button $btnPreCheck; Style-Button $btnRuns
+$script:lvRuns = New-List $card4 12 42 824 72 @(
+    @('开始时间', 110), @('会话', 200), @('状态', 90), @('原因', 420))
+$script:txtStatus = New-Control ([System.Windows.Forms.RichTextBox]) 12 122 824 62 '' $card4
 $script:txtStatus.ReadOnly = $true
 $script:txtStatus.BorderStyle = 'FixedSingle'
-$script:txtStatus.BackColor = [Drawing.Color]::White
-$script:txtStatus.ForeColor = [Drawing.Color]::FromArgb(40, 40, 40)
+$script:txtStatus.BackColor = [Drawing.Color]::FromArgb(250, 251, 252)
+$script:txtStatus.ForeColor = $script:clrText
 
 # ---------------------------------------------------------------- 事件
 $script:txtSearch.Add_TextChanged({ Update-SessionList })
