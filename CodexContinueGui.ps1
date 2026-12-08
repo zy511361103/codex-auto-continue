@@ -187,8 +187,11 @@ function Get-SelectedSessionName {
 }
 
 # ---------------------------------------------------------------- 运行前自检与运行记录
-function Get-PreCheck([string]$Id) {
-    $r = Invoke-Tool @('-PreCheck', '-Session', $Id, '-Json')
+function Get-PreCheck([string]$Id, [switch]$ForScheduled) {
+    # ForScheduled：登记定时任务后使用，按「到点时桌面端已自动关闭」来估算
+    $args = @('-PreCheck', '-Session', $Id, '-Json')
+    if ($ForScheduled) { $args += '-AssumeDesktopClosed' }
+    $r = Invoke-Tool $args
     if ($r.Code -notin 0, 2 -or -not $r.Out.Trim()) {
         Note ('运行前自检没有完成：' + ($r.Out + $r.Err).Trim()) $true
         return $null
@@ -196,15 +199,20 @@ function Get-PreCheck([string]$Id) {
     return ($r.Out | ConvertFrom-Json)
 }
 
-function Show-PreCheck {
-    # 检查按当前状态能否发送：不调用 Codex，不消耗额度
+function Show-PreCheck([switch]$ForScheduled) {
+    # 检查能否发送：不调用 Codex，不消耗额度
     $id = Get-SelectedSessionId
-    if (-not $id) { Note '请先在会话列表里选中一个会话。' $true; return }
+    if (-not $id) { Note '请先在会话列表里选中一个会话。' $true; return $null }
     $script:form.UseWaitCursor = $true
     try {
-        $res = Get-PreCheck $id
+        $res = Get-PreCheck $id -ForScheduled:$ForScheduled
         if ($null -eq $res) { return $null }
-        Note ('运行前自检（会话「{0}」，按当前状态检查，不消耗额度）：' -f (Get-SelectedSessionName))
+        if ($ForScheduled) {
+            Note ('登记后自检（会话「{0}」，按到点时的状态估算，不消耗额度）：' -f (Get-SelectedSessionName))
+            Note '  「会话占用」和「桌面端」两项按执行前 5 分钟自动关闭桌面端来估算。'
+        } else {
+            Note ('运行前自检（会话「{0}」，按当前状态检查，不消耗额度）：' -f (Get-SelectedSessionName))
+        }
         foreach ($it in @($res.检查项)) {
             Note ('  [{0}] {1}：{2}' -f $it.结果, $it.名称, $it.说明) ([string]$it.结果 -eq '不通过')
         }
@@ -336,7 +344,7 @@ $btnNow = New-Control ([System.Windows.Forms.Button]) 268 286 130 40 '立即执�
 $btnSelfTest = New-Control ([System.Windows.Forms.Button]) 408 286 190 40 '定时触发测试'
 
 # 任务区
-[void](New-Control ([System.Windows.Forms.Label]) 16 334 600 20 '待执行任务（到点执行完会自动删除）')
+[void](New-Control ([System.Windows.Forms.Label]) 16 334 600 20 '待执行任务（执行前 5 分钟自动关闭桌面端；执行完自动删除）')
 $script:lvTasks = New-Object System.Windows.Forms.ListView
 $script:lvTasks.Location = New-Object System.Drawing.Point(16, 354)
 $script:lvTasks.Size = New-Object System.Drawing.Size(752, 92)
@@ -400,10 +408,11 @@ $script:hSchedule = {
             Note ('登记失败：' + ($r.Out + $r.Err).Trim()) $true
         } else {
             Note ('已登记：{0} 向会话「{1}」发送「{2}」，时间 {3}。' -f $script:cboMode.Text, (Get-SelectedSessionName), $vals.Message, $vals.At)
+            Note '执行前 5 分钟会自动关闭 Codex 桌面端（未发送的输入会丢失，正在运行的其他任务会被中断）。'
             Note '到点后自动执行，电脑需保持开机并登录；执行完任务自动删除，结果看下方运行记录。'
             Update-TaskList
-            # 登记完按当前状态做一次运行前自检，提前发现「到点却发不出去」的问题
-            if (-not $SmokeTest) { $null = Show-PreCheck }
+            # 登记完估算到点时能否发送，提前发现「到点却发不出去」的问题
+            if (-not $SmokeTest) { $null = Show-PreCheck -ForScheduled }
         }
     } catch { Note ('登记出错：' + $_.Exception.Message) $true }
     finally { $script:form.UseWaitCursor = $false }
@@ -522,7 +531,11 @@ $btnCancel.Add_Click({
     $name = [string]$script:lvTasks.SelectedItems[0].Tag
     try {
         $r = Invoke-Tool @('-Cancel', '-TaskName', $name)
-        if ($r.Code -ne 0) { Note ('取消失败：' + ($r.Out + $r.Err).Trim()) $true } else { Note ('已取消任务：{0}' -f $name) }
+        if ($r.Code -ne 0) { Note ('取消失败：' + ($r.Out + $r.Err).Trim()) $true }
+        else {
+            Note ('已取消任务：{0}' -f $name)
+            if (([string]$r.Out) -match 'CodexContinueQuit_') { Note '配套的「执行前关闭桌面端」任务已一起取消。' }
+        }
     } catch { Note ('取消出错：' + $_.Exception.Message) $true }
     Update-TaskList
 })

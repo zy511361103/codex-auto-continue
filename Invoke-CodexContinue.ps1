@@ -44,8 +44,17 @@
     .\Invoke-CodexContinue.ps1 -Runs
     查看最近的执行记录及结果：运行中、已完成、未通过自检、失败、已中断，并给出原因。
 
+.EXAMPLE
+    .\Invoke-CodexContinue.ps1 -QuitDesktop
+    立即关闭 Codex 桌面端（先请求正常退出，退不出再强制结束），释放它对会话的占用。登记定时任务时会自动安排在执行前 5 分钟做这件事。
+
+.EXAMPLE
+    .\Invoke-CodexContinue.ps1 -AddQuit -TaskName CodexContinue_20261208_1725_01a240f2
+    给一个已登记的定时任务补上「执行前 5 分钟关闭桌面端」的配套任务。
+
 .NOTES
     每次执行（定时或立即）前都会自动做运行前自检，不通过时不发送，原因写进日志。
+    登记定时任务时会同时登记一个配套任务：执行前 5 分钟关闭 Codex 桌面端。取消任务时两者一起取消。
     退出码约定：0 正常结束；3 运行前自检未通过；其他为 Codex 异常退出。
 #>
 [CmdletBinding(DefaultParameterSetName = 'List')]
@@ -68,15 +77,24 @@ param(
     [Parameter(ParameterSetName = 'Cancel')]
     [Parameter(Mandatory = $true, ParameterSetName = 'Run')]
     [Parameter(Mandatory = $true, ParameterSetName = 'Ping')]
+    [Parameter(ParameterSetName = 'Quit')]
+    [Parameter(Mandatory = $true, ParameterSetName = 'AddQuit')]
     [string]$TaskName,
     [Parameter(ParameterSetName = 'Cancel')]
+    [Parameter(ParameterSetName = 'AddQuit')]
     [switch]$Cancel,
+    [Parameter(Mandatory = $true, ParameterSetName = 'Quit')]
+    [switch]$QuitDesktop,
+    [Parameter(Mandatory = $true, ParameterSetName = 'AddQuit')]
+    [switch]$AddQuit,
     [Parameter(ParameterSetName = 'SelfTest')]
     [switch]$SelfTest,
     [Parameter(Mandatory = $true, ParameterSetName = 'PreCheck')]
     [switch]$PreCheck,
     [Parameter(ParameterSetName = 'PreCheck')]
     [switch]$Json,
+    [Parameter(ParameterSetName = 'PreCheck')]
+    [switch]$AssumeDesktopClosed,
     [Parameter(ParameterSetName = 'Runs')]
     [switch]$Runs,
     [Parameter(ParameterSetName = 'Runs')]
@@ -94,6 +112,9 @@ param(
 
 # ---------------------------------------------------------------- 基础设置
 $script:TaskPrefix = 'CodexContinue_'
+# 配套任务：执行前若干分钟关闭 Codex 桌面端，释放它对会话的占用
+$script:QuitTaskPrefix = 'CodexContinueQuit_'
+$script:QuitLeadMinutes = 5
 $script:SelfPath = $MyInvocation.MyCommand.Path
 if (-not $LogDir) { $LogDir = Join-Path (Split-Path -Parent $script:SelfPath) 'logs' }
 $script:CodexHome = $env:CODEX_HOME
@@ -318,7 +339,7 @@ function Test-NetworkExit {
     return [pscustomobject]@{ 结果 = '警告'; 说明 = ('接口返回了意料之外的状态（HTTP {0}），到点后可能无法发送。' -f $code) }
 }
 
-function Invoke-PreCheck($sess) {
+function Invoke-PreCheck($sess, [switch]$AssumeDesktopClosed) {
     $items = New-Object System.Collections.ArrayList
     $fail = 0
     $warn = 0
@@ -327,6 +348,7 @@ function Invoke-PreCheck($sess) {
         param($name, $result, $text)
         [void]$items.Add([pscustomobject]@{ 名称 = $name; 结果 = $result; 说明 = $text })
     }
+    $desk = @(Get-DesktopProcesses)
 
     $running = @(Get-ResumeProcesses $sess.Id)
     if ($running.Count -gt 0) {
@@ -337,17 +359,25 @@ function Invoke-PreCheck($sess) {
     if ($running.Count -eq 0) {
         $lockFile = Join-Path $script:CodexHome ('thread-writer-locks\' + $sess.Id + '.lock')
         $held = (Test-FileHeld $lockFile) -or (Test-FileHeld $sess.Rollout)
-        if ($held) {
+        if (-not $held) {
+            & $add '会话占用' '通过' '会话没有被占用。'
+        } elseif ($AssumeDesktopClosed -and $desk.Count -gt 0) {
+            # 登记后估算到点时的状态：桌面端会在执行前自动关闭，占用随之释放
+            & $add '会话占用' '说明' ('会话现在被桌面端占用。已登记的配套任务会在执行前 {0} 分钟关闭桌面端，届时占用释放。' -f $script:QuitLeadMinutes)
+        } else {
             $fail++; [void]$blocking.Add('会话被其他程序占用')
             & $add '会话占用' '不通过' '这个会话正被其他程序占用（通常是桌面端打开过它）。请完全退出桌面端后重试，只切到别的会话不行。'
-        } else { & $add '会话占用' '通过' '会话没有被占用。' }
+        }
     }
 
-    $desk = @(Get-DesktopProcesses)
-    if ($desk.Count -gt 0) {
+    if ($desk.Count -eq 0) {
+        & $add '桌面端' '通过' '桌面端没有运行。'
+    } elseif ($AssumeDesktopClosed) {
+        & $add '桌面端' '说明' ('桌面端正在运行，执行前 {0} 分钟会自动关闭。' -f $script:QuitLeadMinutes)
+    } else {
         $warn++
-        & $add '桌面端' '警告' '桌面端正在运行。它打开过的会话会被锁；续跑期间不要在桌面端打开这个会话，最稳妥是完全退出桌面端。'
-    } else { & $add '桌面端' '通过' '桌面端没有运行。' }
+        & $add '桌面端' '警告' '桌面端正在运行。它打开过的会话会被锁；定时任务会在执行前自动关闭桌面端，立即执行前请先手动退出桌面端。'
+    }
 
     $net = Test-NetworkExit
     if ($net.结果 -eq '不通过') { $fail++; [void]$blocking.Add('网络出口不通或被拦截') } elseif ($net.结果 -eq '警告') { $warn++ }
@@ -495,6 +525,106 @@ function Remove-OwnTask([string]$Name) {
         Unregister-ScheduledTask -TaskName $Name -Confirm:$false -ErrorAction Stop
         return $true
     } catch { return $false }
+}
+
+# ---------------------------------------------------------------- 执行前关闭桌面端
+function Get-QuitTaskName([string]$RunName) {
+    # 续跑任务与配套任务的对应关系：只差前缀
+    if ($RunName.StartsWith($script:TaskPrefix, [StringComparison]::Ordinal)) {
+        return $script:QuitTaskPrefix + $RunName.Substring($script:TaskPrefix.Length)
+    }
+    return ''
+}
+
+function Get-QuitTime([datetime]$When) {
+    # 默认在执行前 N 分钟关闭；剩余时间不足时，最早在半分钟后关闭（给登记操作留出收尾时间）
+    $q = $When.AddMinutes(-$script:QuitLeadMinutes)
+    $earliest = (Get-Date).AddSeconds(30)
+    if ($q -lt $earliest) { $q = $earliest }
+    return $q
+}
+
+function Get-DesktopCodexProcesses {
+    # 桌面端自带的内核进程（app-server、exec-server），只认安装包目录下的 codex.exe。
+    # 正在执行的续跑进程（codex.exe exec resume）不在此列，不会被关闭。
+    return @(Get-Process -Name 'codex' -ErrorAction SilentlyContinue | Where-Object {
+        ($_.Path -like '*\OpenAI.Codex_*') -and ($_.CommandLine -match '\b(app-server|exec-server)\b')
+    })
+}
+
+function Get-DesktopLeftovers {
+    # 桌面端还剩哪些进程：界面进程 + 它带的内核进程（不含正在执行的续跑）
+    return @(@(Get-Process -Name 'ChatGPT' -ErrorAction SilentlyContinue) + @(Get-DesktopCodexProcesses))
+}
+
+function Wait-DesktopGone([int]$Seconds) {
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    while ((Get-Date) -lt $deadline) {
+        if (@(Get-DesktopLeftovers).Count -eq 0) { return $true }
+        Start-Sleep -Milliseconds 500
+    }
+    return (@(Get-DesktopLeftovers).Count -eq 0)
+}
+
+function Stop-DesktopApp {
+    # 关闭 Codex 桌面端以释放它对会话的占用。先请求正常退出，退不出再强制结束。
+    # 返回说明文字（每个元素一行）。
+    $lines = New-Object System.Collections.ArrayList
+    $ui = @(Get-Process -Name 'ChatGPT' -ErrorAction SilentlyContinue)
+    if ($ui.Count -eq 0) {
+        [void]$lines.Add('桌面端没有在运行，无需关闭。')
+        return @($lines)
+    }
+    $srv = @(Get-DesktopCodexProcesses)
+    [void]$lines.Add(('发现桌面端：界面进程 {0} 个，内核进程 {1} 个。' -f $ui.Count, $srv.Count))
+
+    # 第一步：请求正常退出（相当于用户自己关闭），给它把数据写完的机会
+    $asked = 0
+    foreach ($p in @($ui | Where-Object { $_.MainWindowHandle -ne 0 })) {
+        try { if ($p.CloseMainWindow()) { $asked++ } } catch { }
+    }
+    if ($asked -gt 0) {
+        [void]$lines.Add('已请求桌面端正常退出，最多等待 10 秒。')
+        if (Wait-DesktopGone 10) {
+            [void]$lines.Add('桌面端已正常退出。')
+            return @($lines)
+        }
+        [void]$lines.Add('桌面端没有在 10 秒内退出（可能只是收进了托盘），改为强制结束。')
+    } else {
+        [void]$lines.Add('桌面端没有可响应关闭请求的窗口，直接结束进程。')
+    }
+
+    # 第二步：强制结束。先界面进程，再它带的内核进程
+    foreach ($p in @(Get-Process -Name 'ChatGPT' -ErrorAction SilentlyContinue)) {
+        try { Stop-Process -Id $p.Id -Force -ErrorAction Stop } catch { }
+    }
+    foreach ($p in @(Get-DesktopCodexProcesses)) {
+        try { Stop-Process -Id $p.Id -Force -ErrorAction Stop } catch { }
+    }
+    if (Wait-DesktopGone 10) {
+        [void]$lines.Add('桌面端进程已全部结束。')
+    } else {
+        [void]$lines.Add('仍有 {0} 个桌面端进程没能结束，执行时请留意运行记录。' -f @(Get-DesktopLeftovers).Count)
+    }
+    return @($lines)
+}
+
+function Register-QuitTask([string]$Name, [datetime]$When, [string]$SessionId, [string]$SessionName) {
+    $argLine = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -QuitDesktop -TaskName {1} -Session {2} -LogDir "{3}"' -f `
+        $script:SelfPath, $Name, $SessionId, $LogDir
+    Register-ContinueTask -Name $Name -When $When -ArgLine $argLine -WorkDir (Split-Path -Parent $script:SelfPath) `
+        -Description ('执行前 {0} 分钟自动关闭 Codex 桌面端 | 会话：{1}' -f $script:QuitLeadMinutes, $SessionName)
+}
+
+function Add-QuitTaskFor([string]$RunName, [datetime]$When, [string]$SessionId, [string]$SessionName) {
+    # 登记配套任务；失败只提醒，不影响已经登记好的续跑任务。返回是否在半分钟内就会关闭桌面端
+    $quitName = Get-QuitTaskName $RunName
+    $quitAt = Get-QuitTime $When
+    Register-QuitTask -Name $quitName -When $quitAt -SessionId $SessionId -SessionName $SessionName
+    Say ('  桌面端   : 执行前 {0} 分钟（{1}）自动关闭 Codex 桌面端，释放会话占用。' -f $script:QuitLeadMinutes, $quitAt.ToString('HH:mm')) 'Green'
+    # 距执行不足 N 分钟时，关闭时间被提前到「半分钟后」，需要明确告知
+    $soon = ($When.AddMinutes(-$script:QuitLeadMinutes) -lt (Get-Date).AddSeconds(30))
+    if ($soon) { Say '  注意：距执行不足 5 分钟，桌面端会在约 30 秒后关闭。' 'Yellow' }
 }
 
 function Resolve-At([string]$Text) {
@@ -704,10 +834,74 @@ function Invoke-Schedule {
     Say ('  权限模式 : {0} {1}' -f $modeInfo.Mode, $modeInfo.Note)
     Say ('  工作目录 : {0}' -f $ctx.Cwd)
     Say ('  计划任务 : {0}' -f $name)
+    try {
+        Add-QuitTaskFor -RunName $name -When $when -SessionId $sess.Id -SessionName $sess.Name
+    } catch {
+        Say ('  [警告] 未能登记「自动关闭桌面端」的配套任务：{0}' -f $_.Exception.Message) 'Yellow'
+    }
     Say ('  日志目录 : {0}' -f $LogDir)
     Say '  到点后将执行官方命令：' 'Cyan'
     Say ('    ' + (Format-CommandLine $exe (Build-CodexArgs $sess $Message $modeInfo '<日志目录>\…last-message.txt'))) 'Cyan'
     Say '注意：电脑需保持开机且当前用户保持登录；若当时处于睡眠，唤醒后会补跑。' 'Yellow'
+    Say '注意：自动关闭桌面端时，桌面端里还没发送的输入会丢失，正在运行的其他任务会被中断。' 'Yellow'
+}
+
+function Invoke-Quit {
+    # 关闭桌面端并记录结果。作为计划任务运行时，结束后删除自己的任务
+    New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+    $log = Join-Path $LogDir ('quit_{0}.log' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    $lines = New-Object System.Collections.ArrayList
+    [void]$lines.Add(('{0} 自动关闭 Codex 桌面端（计划任务：{1}）' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $TaskName))
+    $code = 0
+    try {
+        foreach ($l in (Stop-DesktopApp)) { [void]$lines.Add($l) }
+        # 关闭后核对目标会话是否已不被占用
+        if ($Session) {
+            $sess = Resolve-Session $Session
+            $lockFile = Join-Path $script:CodexHome ('thread-writer-locks\' + $sess.Id + '.lock')
+            if ((Test-FileHeld $lockFile) -or (Test-FileHeld $sess.Rollout)) {
+                [void]$lines.Add('目标会话「{0}」仍被占用，到点后运行前自检会拦住，不会发送。' -f $sess.Name)
+                $code = 1
+            } else {
+                [void]$lines.Add('目标会话「{0}」已不被占用。' -f $sess.Name)
+            }
+        }
+    } catch {
+        [void]$lines.Add('[错误] ' + $_.Exception.Message)
+        $code = 1
+    } finally {
+        ($lines -join "`n") | Out-File -FilePath $log -Encoding utf8
+        Remove-OwnTask $TaskName | Out-Null
+    }
+    foreach ($l in $lines) { Say $l 'Gray' }
+    Say ('日志：{0}' -f $log)
+    if ($code -ne 0) { exit 1 }
+    exit 0
+}
+
+function Invoke-AddQuit {
+    # 给已登记的续跑任务补上配套的关闭任务
+    Import-TaskModule
+    $runName = $TaskName
+    $quitName = Get-QuitTaskName $runName
+    if (-not $quitName) { Fail ('「{0}」不是续跑任务名（应以 {1} 开头）。' -f $runName, $script:TaskPrefix) }
+    $t = Get-ScheduledTask -TaskName $runName -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -eq $runName }
+    if (-not $t) { Fail ('找不到任务：{0}' -f $runName) }
+    $next = (Get-ScheduledTaskInfo -TaskName $runName -TaskPath $t.TaskPath).NextRunTime
+    if ($next -le (Get-Date)) { Fail ('任务 {0} 的执行时间已过，不能再补配套任务。' -f $runName) }
+    $sid = $Session
+    if (-not $sid) {
+        # 任务名末尾是会话 ID 的前 8 位，用它找到完整 ID
+        $short = ($runName -split '_')[-1]
+        $hit = @(Get-SessionRows 0 | Where-Object { $_.ID.StartsWith($short, [StringComparison]::OrdinalIgnoreCase) })
+        if ($hit.Count -eq 1) { $sid = $hit[0].ID } else { Fail '无法从任务名判断会话，请加 -Session 指定会话 ID。' }
+    }
+    $sess = Resolve-Session $sid
+    $quitAt = Get-QuitTime $next
+    Register-QuitTask -Name $quitName -When $quitAt -SessionId $sess.Id -SessionName $sess.Name
+    Say ('已补上配套任务：{0}' -f $quitName) 'Green'
+    Say ('  将在 {0} 关闭 Codex 桌面端（续跑任务 {1} 执行）。' -f $quitAt.ToString('yyyy-MM-dd HH:mm'), $next.ToString('HH:mm'))
+    Say '取消续跑任务时，这个配套任务会一起取消。'
 }
 
 function Invoke-Now {
@@ -780,12 +974,14 @@ function Invoke-SelfTest {
 try {
     if ($Ping) { Invoke-Ping }
     elseif ($Run) { Invoke-Runner }
+    elseif ($QuitDesktop) { Invoke-Quit }
+    elseif ($AddQuit) { Invoke-AddQuit }
     elseif ($SelfTest) { Invoke-SelfTest }
     elseif ($PreCheck) {
         if (-not $Session) { Fail '请用 -Session 指定要检查的会话（名称或 ID）。' }
         Import-CodexDotEnv
         $sess = Resolve-Session $Session
-        $pre = Invoke-PreCheck $sess
+        $pre = Invoke-PreCheck $sess -AssumeDesktopClosed:$AssumeDesktopClosed
         if ($Json) {
             ConvertTo-Json -InputObject ([pscustomobject]@{
                 通过 = [bool]$pre.Passed; 不通过数 = $pre.FailCount; 警告数 = $pre.WarnCount; 建议 = $pre.Advice; 检查项 = @($pre.Items)
@@ -800,6 +996,9 @@ try {
         Import-TaskModule
         Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
         Say ('已取消任务：{0}' -f $TaskName) 'Green'
+        # 取消续跑任务时，配套的「关闭桌面端」任务一起取消
+        $quitName = Get-QuitTaskName $TaskName
+        if ($quitName -and (Remove-OwnTask $quitName)) { Say ('已同时取消配套任务：{0}' -f $quitName) }
     }
     elseif ($Tasks) { Show-Tasks }
     elseif ($ListJson) { ConvertTo-Json -InputObject @(Get-SessionRows $Top) -Compress -Depth 3 }

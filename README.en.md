@@ -20,7 +20,7 @@ Double-click `打开界面.vbs` (the file name means "Open interface"):
 2. Set the time.
 3. Click 「登记定时任务」 (Schedule task). You can close the window afterwards.
 
-The task is registered in Windows Task Scheduler and runs in the background with no window. Results are shown under 「运行记录」 (Run history) in the app; full logs are written to `logs\`.
+The task is registered in Windows Task Scheduler and runs in the background with no window. Threads opened in the desktop app stay locked by it, so the **Codex desktop app is closed automatically 5 minutes before the run**. Results are shown under 「运行记录」 (Run history) in the app; full logs are written to `logs\`.
 
 The default prompt is 「继续任务」, which means "continue the task".
 
@@ -42,7 +42,7 @@ Run in PowerShell 7:
 
 ## Notes
 
-- **Quit the Codex desktop app completely before the scheduled time.** Otherwise the target thread is locked and nothing is sent.
+- When the desktop app is closed automatically, unsent input in it is lost and any other task running in it is interrupted.
 - The usage limit cannot be checked in advance. If the limit has not reset, the run fails and you need to schedule it again.
 - The PC must stay on and signed in. Each scheduled task deletes itself after it runs.
 
