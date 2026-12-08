@@ -617,8 +617,10 @@ $script:outBox.BorderStyle = 'None'
 $script:outBox.BackColor = [Drawing.Color]::FromArgb(250, 251, 252)
 $script:outBox.ForeColor = $script:clrText
 $formOut.Controls.Add($script:outBox)
-# 关闭只是隐藏：保留内容与窗口句柄，后续输出继续同步
-$formOut.Add_FormClosing({ $_.Cancel = $true; $formOut.Hide() })
+# 用户点弹窗的 × 时只是隐藏（保留内容与句柄）；主窗口关闭引发的连带关闭必须放行，否则主进程退不出
+$formOut.Add_FormClosing({
+    if ($_.CloseReason -eq 'UserClosing') { $_.Cancel = $true; $formOut.Hide() }
+})
 if ($sysDpi -gt 96) { $formOut.Scale((New-Object System.Drawing.SizeF($k, $k))) }
 
 function Show-OutputWindow {
