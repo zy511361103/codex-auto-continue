@@ -17,7 +17,7 @@
     在最近的 04:30（已过则为明天）向名称匹配的会话发送“继续任务”。
 
 .EXAMPLE
-    .\Invoke-CodexContinue.ps1 -Session <会话ID> -At "2026-12-02 04:30" -Message "继续任务，从上次中断的地方接着做" -Mode WorkspaceWrite
+    .\Invoke-CodexContinue.ps1 -Session "<会话ID>" -At "2026-12-02 04:30" -Message "继续任务，从上次中断的地方接着做" -Mode WorkspaceWrite
     指定完整时间、自定义提示词、指定权限模式。
 
 .EXAMPLE
