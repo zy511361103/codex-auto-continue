@@ -109,6 +109,14 @@ function Note([string]$Text, [bool]$IsError = $false) {
     Add-Output ($line + "`r`n") $color
 }
 
+function Note-Visible([string]$Text) {
+    # 失败反馈必须看得见：写输出 + 系统消息框（冒烟模式不弹窗，避免阻塞）
+    Note $Text $true
+    if (-not $SmokeTest) {
+        [void][System.Windows.Forms.MessageBox]::Show($script:form, $Text, '限额恢复时间', 'OK', 'Warning')
+    }
+}
+
 function Save-Settings {
     try {
         [pscustomobject]@{
@@ -665,18 +673,18 @@ $btnQuota.Add_Click({
     $script:form.UseWaitCursor = $true
     try {
         $r = Invoke-Tool @('-QuotaJson')
-        if ($r.Code -ne 0 -or -not $r.Out.Trim()) { Note ('读不到限额快照：' + ($r.Out + $r.Err).Trim()) $true; return }
+        if ($r.Code -ne 0 -or -not $r.Out.Trim()) { Note-Visible ('读不到限额快照：' + ($r.Out + $r.Err).Trim()); return }
         $q = $r.Out | ConvertFrom-Json
         $reset = [DateTimeOffset]::FromUnixTimeSeconds([long]$q.重置epoch).LocalDateTime
         if ($reset -le (Get-Date)) {
-            Note ('快照里的重置时间（{0}）已经过去，快照较旧（{1}）。先在桌面端活动一下刷新快照，再点本按钮。' -f $reset.ToString('MM-dd HH:mm'), $q.快照时间) $true
+            Note-Visible ('快照里的重置时间（{0}）已经过去，快照较旧（{1}）。先在桌面端活动一下刷新快照，再点本按钮。' -f $reset.ToString('MM-dd HH:mm'), $q.快照时间)
             return
         }
         $script:dtpTime.Value = $reset.AddMinutes(5)
         Note ('已填入限额恢复时间：{0}（窗口重置 {1} + 5 分钟缓冲）。' -f $script:dtpTime.Value.ToString('yyyy-MM-dd HH:mm'), $reset.ToString('MM-dd HH:mm:ss'))
         Note ('快照时间 {0}：5 小时窗口已用 {1}%，周窗口已用 {2}%。' -f $q.快照时间, $q.已用百分比, $q.周已用百分比)
         if (-not $q.达到限额) { Note '当前尚未达到限额；若在本窗口内用到限额，恢复时间就是上面这个重置时刻。' }
-    } catch { Note ('读取限额快照出错：' + $_.Exception.Message) $true }
+    } catch { Note-Visible ('读取限额快照出错：' + $_.Exception.Message) }
     finally { $script:form.UseWaitCursor = $false }
 })
 
@@ -1018,6 +1026,14 @@ if ($SmokeTest) {
                 $rq = Invoke-Tool @('-QuotaJson')
                 if ($rq.Code -eq 0 -and $rq.Out.Trim()) { $script:smokeQuota = '有' }
             } catch { }
+            # 真实点击「限额恢复时间」，验证时间框被填值（随后恢复原值）
+            $script:smokeQuotaFill = '未填'
+            $oldTime = $script:dtpTime.Value
+            try {
+                $btnQuota.PerformClick()
+                if ($script:dtpTime.Value -ne $oldTime) { $script:smokeQuotaFill = $script:dtpTime.Value.ToString('MM-dd HH:mm') }
+            } catch { }
+            $script:dtpTime.Value = $oldTime
             $bmp = New-Object System.Drawing.Bitmap($form.Width, $form.Height)
             $form.DrawToBitmap($bmp, (New-Object System.Drawing.Rectangle(0, 0, $form.Width, $form.Height)))
             $bmp.Save($script:smokeShot, [Drawing.Imaging.ImageFormat]::Png)
@@ -1029,7 +1045,7 @@ if ($SmokeTest) {
             $script:dtpTime.Value.ToString('HH:mm:ss'), $script:dtpTime.Text, $script:smokeRegistered, $taggedNow, $script:smokeTailDone, $script:smokeTailText, $script:smokeKept, $taggedNow,
             $script:smokePreCount, $script:smokePrePassed, $script:smokeRunRows
         $progTexts = @($script:lvTasks.Items | ForEach-Object { $_.SubItems[1].Text }) -join '/'
-        $diag += ' | 自动刷新已触发={0} | 触发后计时器已停={1} | 进度列={2} | 单击看日志={3} | 限额快照={4}' -f $script:smokeTickSeen, (-not $script:timerRuns.Enabled), $progTexts, $script:smokeLogView, $script:smokeQuota
+        $diag += ' | 自动刷新已触发={0} | 触发后计时器已停={1} | 进度列={2} | 单击看日志={3} | 限额快照={4} | 按钮填值={5}' -f $script:smokeTickSeen, (-not $script:timerRuns.Enabled), $progTexts, $script:smokeLogView, $script:smokeQuota, $script:smokeQuotaFill
         Set-Content -LiteralPath ($script:smokeShot + '.txt') -Value $diag -Encoding UTF8
         $form.Close()
     })

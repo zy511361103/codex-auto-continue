@@ -980,20 +980,30 @@ function Get-QuotaSnapshot {
             if ($fs.Length -gt 512KB) { [void]$fs.Seek(-512KB, [IO.SeekOrigin]::End) }
             $sr = New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8)
             $text = $sr.ReadToEnd(); $sr.Dispose(); $fs.Dispose()
+            # 从尾部往前找第一条有效快照：跳过 premium 空壳（primary 为 null）等非 codex 记录
             $idx = $text.LastIndexOf('"rate_limits"')
-            if ($idx -lt 0) { continue }
-            $start = $text.LastIndexOf("`n", $idx)
-            if ($start -lt 0) { $start = 0 } else { $start += 1 }
-            $end = $text.IndexOf("`n", $idx)
-            if ($end -lt 0) { $end = $text.Length }
-            $obj = $text.Substring($start, $end - $start).Trim() | ConvertFrom-Json
-            if (-not $obj.payload.rate_limits) { continue }
-            $ts = [datetime]$obj.timestamp
-            # rollout 的 timestamp 是 UTC（带 Z），统一转本地时间
-            if ($ts.Kind -eq [DateTimeKind]::Utc) { $ts = $ts.ToLocalTime() }
-            elseif ($ts.Kind -eq [DateTimeKind]::Unspecified) { $ts = [DateTime]::SpecifyKind($ts, [DateTimeKind]::Utc).ToLocalTime() }
+            $rl = $null; $ts = $null
+            while ($idx -ge 0) {
+                $start = $text.LastIndexOf("`n", $idx)
+                if ($start -lt 0) { $start = 0 } else { $start += 1 }
+                $end = $text.IndexOf("`n", $idx)
+                if ($end -lt 0) { $end = $text.Length }
+                $obj = $null
+                try { $obj = $text.Substring($start, $end - $start).Trim() | ConvertFrom-Json } catch { }
+                $cand = $obj.payload.rate_limits
+                if ($cand -and $cand.primary -and ([long]$cand.primary.resets_at) -gt 0 -and $cand.limit_id -eq 'codex') {
+                    $rl = $cand
+                    $ts = [datetime]$obj.timestamp
+                    # rollout 的 timestamp 是 UTC（带 Z），统一转本地时间
+                    if ($ts.Kind -eq [DateTimeKind]::Utc) { $ts = $ts.ToLocalTime() }
+                    elseif ($ts.Kind -eq [DateTimeKind]::Unspecified) { $ts = [DateTime]::SpecifyKind($ts, [DateTimeKind]::Utc).ToLocalTime() }
+                    break
+                }
+                if ($idx -eq 0) { break }
+                $idx = $text.LastIndexOf('"rate_limits"', $idx - 1)
+            }
+            if ($null -eq $rl) { continue }
             if ($null -eq $best -or $ts -gt $best.快照时间) {
-                $rl = $obj.payload.rate_limits
                 $best = [pscustomobject]@{
                     快照时间     = $ts
                     来源         = $f.Name
