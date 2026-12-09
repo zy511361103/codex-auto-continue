@@ -103,6 +103,8 @@ param(
     [switch]$QuotaJson,
     [switch]$WakeToRun,
     [switch]$LoadOnly,
+    [switch]$CleanLogs,
+    [int]$RetainDays = 30,
     [ValidateSet('Inherit', 'FullAccess', 'WorkspaceWrite', 'ReadOnly')]
     [string]$Mode = 'Inherit',
     [string]$Message = '继续任务',
@@ -735,6 +737,24 @@ function Format-Span([datetime]$When) {
     return ($parts -join ' ')
 }
 
+function Remove-ExpiredLogs([string]$Dir, [int]$Days) {
+    # 清理超过保留天数的日志文件（连同对应的回复文件）；返回删除个数
+    if (-not $Dir -or -not (Test-Path -LiteralPath $Dir)) { return 0 }
+    if ($Days -lt 1) { $Days = 1 }
+    $cut = (Get-Date).AddDays(-$Days)
+    $n = 0
+    foreach ($f in @(Get-ChildItem -LiteralPath $Dir -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Extension -eq '.log' -and $_.LastWriteTime -lt $cut })) {
+        try {
+            Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop
+            $n++
+            $last = $f.FullName -replace '\.log$', '.last-message.txt'
+            if (Test-Path -LiteralPath $last) { Remove-Item -LiteralPath $last -Force }
+        } catch { }
+    }
+    return $n
+}
+
 function Get-RunFailureReason([string]$Text) {
     if ($Text -match 'already has an active writer|thread-store conflict') { return '会话被桌面端占用（当时桌面端没有完全退出）' }
     if ($Text -match 'Unable to load site|403 Forbidden') { return '网络出口被 OpenAI 拒绝（代理节点被拦）' }
@@ -1214,6 +1234,11 @@ try {
             Say ('  达到限额  ：{0}' -f $(if ($q.达到限额) { '是' } else { '否' }))
             Say '说明：快照来自最近一次 Codex 活动；在本窗口内用到限额时，恢复时间就是上面的重置时间。'
         }
+    }
+    elseif ($CleanLogs) {
+        $n = Remove-ExpiredLogs $LogDir $RetainDays
+        Say ('已清理 {0} 个超期日志文件（保留 {1} 天）。' -f $n, $RetainDays)
+        exit 0
     }
     elseif ($Runs -or $RunsJson) {
         if ($RunsJson) { ConvertTo-Json -InputObject @(Get-RunRows) -Compress -Depth 3 } else { Show-Runs }

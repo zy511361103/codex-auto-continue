@@ -91,6 +91,22 @@ $user = '{"type":"response_item","payload":{"type":"message","role":"user","cont
 Write-Rollout $fileA @($assistant, $user)
 Assert ((Get-LastAssistantText $fileA) -eq '全部完成，总结如下。') '跳过用户消息取最后助手回复'
 
+Write-Host '== 日志保留清理 =='
+$ld = Join-Path $root 'logs'
+New-Item -ItemType Directory -Force -Path $ld | Out-Null
+$old = Join-Path $ld '20261001-000000_abcd1234.log'
+Set-Content -LiteralPath $old -Value 'x' -Encoding UTF8
+(Get-Item -LiteralPath $old).LastWriteTime = (Get-Date).AddDays(-40)
+$oldLast = $old -replace '\.log$', '.last-message.txt'
+Set-Content -LiteralPath $oldLast -Value 'y' -Encoding UTF8
+$new = Join-Path $ld '20261210-000000_abcd1234.log'
+Set-Content -LiteralPath $new -Value 'z' -Encoding UTF8
+$n = Remove-ExpiredLogs $ld 30
+Assert ($n -eq 1) '只清理超期文件'
+Assert (-not (Test-Path -LiteralPath $old)) '超期日志已删'
+Assert (-not (Test-Path -LiteralPath $oldLast)) '对应回复一并删除'
+Assert (Test-Path -LiteralPath $new) '新日志保留'
+
 Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host ''
 if ($script:failures.Count -gt 0) {

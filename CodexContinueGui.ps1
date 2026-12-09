@@ -159,6 +159,7 @@ function Save-Settings {
             Message = $script:txtMessage.Text
             Wake    = [bool]$script:chkWake.Checked
             LastSeenRun = [string]$script:LastSeenRun
+            RetainDays = [int]$script:numRetain.Value
         } | ConvertTo-Json | Set-Content -LiteralPath $script:SettingsPath -Encoding UTF8
     } catch { }
 }
@@ -170,6 +171,7 @@ function Restore-Settings {
         if ($s.Message) { $script:txtMessage.Text = [string]$s.Message }
         if ($null -ne $s.Wake) { $script:chkWake.Checked = [bool]$s.Wake }
         if ($s.LastSeenRun) { $script:LastSeenRun = [string]$s.LastSeenRun }
+        if ($s.RetainDays) { $script:numRetain.Value = [Math]::Min(365, [Math]::Max(1, [int]$s.RetainDays)) }
         if ($s.Mode) {
             foreach ($k in $script:ModeMap.Keys) { if ($script:ModeMap[$k] -eq $s.Mode) { $script:cboMode.SelectedItem = $k; break } }
         }
@@ -687,7 +689,12 @@ $btnDelRun = New-Control ([System.Windows.Forms.Button]) 12 178 110 28 '删除�
 $btnClearRuns = New-Control ([System.Windows.Forms.Button]) 130 178 110 28 '清空记录' $card4
 $btnShowOut = New-Control ([System.Windows.Forms.Button]) 248 178 110 28 '显示输出' $card4
 Style-Button $btnDelRun; Style-Button $btnClearRuns; Style-Button $btnShowOut
-$script:lblRowHint = New-Hint $card4 366 182 470 '输出窗口：查看所选记录的日志或实时过程'
+[void](New-Control ([System.Windows.Forms.Label]) 366 182 60 18 '保留天数' $card4)
+$script:numRetain = New-Control ([System.Windows.Forms.NumericUpDown]) 430 178 60 26 '' $card4
+$script:numRetain.Minimum = 1
+$script:numRetain.Maximum = 365
+$script:numRetain.Value = 30
+$script:lblRowHint = New-Hint $card4 500 182 336 '输出窗口：执行日志 / 最后回复'
 
 # 锚定：窗口缩放时输入框/列表横向 stretch，运行记录区纵向 stretch，按钮靠边
 $card0.Anchor = 'Top,Left,Right'
@@ -713,6 +720,7 @@ $btnRuns.Anchor = 'Top,Right'
 $btnDelRun.Anchor = 'Bottom,Left'
 $btnClearRuns.Anchor = 'Bottom,Left'
 $btnShowOut.Anchor = 'Bottom,Left'
+$script:numRetain.Anchor = 'Bottom,Left'
 $script:lblRowHint.Anchor = 'Bottom,Left'
 
 # 按系统 DPI 等比放大整个布局（布局按 96 DPI 设计）：高缩放屏幕上清晰且大小合适
@@ -730,13 +738,30 @@ $formOut.StartPosition = 'CenterParent'
 $formOut.Font = $script:font
 $formOut.BackColor = [Drawing.Color]::White
 $formOut.Owner = $form
+$script:outTabs = New-Object System.Windows.Forms.TabControl
+$script:outTabs.Dock = 'Fill'
+$tabLog = New-Object System.Windows.Forms.TabPage
+$tabLog.Text = '执行日志'
+$tabReply = New-Object System.Windows.Forms.TabPage
+$tabReply.Text = '最后回复'
 $script:outBox = New-Object System.Windows.Forms.RichTextBox
 $script:outBox.Dock = 'Fill'
 $script:outBox.ReadOnly = $true
 $script:outBox.BorderStyle = 'None'
 $script:outBox.BackColor = [Drawing.Color]::FromArgb(250, 251, 252)
 $script:outBox.ForeColor = $script:clrText
-$formOut.Controls.Add($script:outBox)
+$tabLog.Controls.Add($script:outBox)
+$script:replyBox = New-Object System.Windows.Forms.RichTextBox
+$script:replyBox.Dock = 'Fill'
+$script:replyBox.ReadOnly = $true
+$script:replyBox.BorderStyle = 'None'
+$script:replyBox.BackColor = [Drawing.Color]::FromArgb(250, 251, 252)
+$script:replyBox.ForeColor = $script:clrText
+$script:replyBox.Text = '（选中一条运行记录后，这里显示该次执行保存的最后回复）'
+$tabReply.Controls.Add($script:replyBox)
+$script:outTabs.TabPages.Add($tabLog)
+$script:outTabs.TabPages.Add($tabReply)
+$formOut.Controls.Add($script:outTabs)
 # 用户点弹窗的 × 时只是隐藏（保留内容与句柄）；主窗口关闭引发的连带关闭必须放行，否则主进程退不出
 $formOut.Add_FormClosing({
     if ($_.CloseReason -eq 'UserClosing') { $_.Cancel = $true; $formOut.Hide() }
@@ -749,6 +774,18 @@ function Show-OutputWindow {
     $formOut.Activate()
     $script:outBox.SelectionStart = $script:outBox.TextLength
     $script:outBox.ScrollToCaret()
+}
+
+function Set-ReplyContent([string]$Log) {
+    # 输出窗口「最后回复」页：读取该次执行保存的 last-message 文件
+    if (-not $script:replyBox) { return }
+    $last = $Log -replace '\.log$', '.last-message.txt'
+    if ($Log -and (Test-Path -LiteralPath $last)) {
+        $t = ''
+        try { $t = Get-Content -LiteralPath $last -Raw -Encoding UTF8 } catch { }
+        if ($t -and $t.Trim()) { $script:replyBox.Text = $t.Trim(); return }
+    }
+    $script:replyBox.Text = '（这条记录没有回复文件：执行未结束，或失败时未保存回复）'
 }
 
 # ---------------------------------------------------------------- 事件
@@ -899,6 +936,7 @@ function Update-NowTail {
                 if ($lt -match 'active writer|thread-store conflict|被其他程序占用') { [void](Offer-QuitDesktop '立即执行没有发送') }
             }
             $last = $script:nowLog -replace '\.log$', '.last-message.txt'
+            Set-ReplyContent $script:nowLog
             if (Test-Path -LiteralPath $last) {
                 $text = (Get-Content -LiteralPath $last -Raw -Encoding UTF8)
                 if ($text -and $text.Trim()) {
@@ -1075,6 +1113,7 @@ $script:lvRuns.Add_SelectedIndexChanged({
         if ($script:outBox.IsHandleCreated) { $script:outBox.Clear() }
         Add-Output ('查看日志：' + $log + "`r`n") ([Drawing.Color]::FromArgb(40, 40, 40))
         Add-Output ($text.TrimEnd() + "`r`n") $script:clrSub
+        Set-ReplyContent $log
         Show-OutputWindow
     } catch { Note ('读取日志出错：' + $_.Exception.Message) $true }
 })
@@ -1095,6 +1134,13 @@ $form.Add_Shown({
     $script:smokeStep = '读取运行记录'
     $null = Update-RunStatus
     $script:smokeStep = '启动流程完成'
+    if (-not $SmokeTest) {
+        # 启动时按保留天数自动清理超期日志
+        $rc = Invoke-Tool @('-CleanLogs', '-RetainDays', ([string]$script:numRetain.Value))
+        if ($rc.Code -eq 0 -and $rc.Out -match '已清理 (\d+)') {
+            if ([int]$Matches[1] -gt 0) { Note ('已自动清理 {0} 个超过保留天数的日志文件。' -f $Matches[1]) }
+        }
+    }
 })
 
 if ($SmokeTest) {
@@ -1172,6 +1218,20 @@ if ($SmokeTest) {
                 $script:smokeTailDone = ($null -eq $script:nowProc)
                 $script:smokeTailText = $script:OutBuffer.ToString().Contains('body line 中文输出') -and $script:OutBuffer.ToString().Contains('这是最后一条回复')
             } catch { Note ('冒烟测试后台跟踪出错：' + $_.Exception.Message) $true; $script:smokeTailDone = $false; $script:smokeTailText = $false }
+            # 实测「日志保留清理」：在冒烟日志目录里放一旧一新两个文件，只应删旧的
+            $script:smokeStep = '日志保留清理'
+            $script:smokeRetain = $false
+            try {
+                $oldLog = Join-Path $script:LogDir ('{0}_oldfake.log' -f (Get-Date).AddDays(-40).ToString('yyyyMMdd-HHmmss'))
+                Set-Content -LiteralPath $oldLog -Value 'old' -Encoding UTF8
+                (Get-Item -LiteralPath $oldLog).LastWriteTime = (Get-Date).AddDays(-40)
+                $newLog = Join-Path $script:LogDir ('{0}_newfake.log' -f (Get-Date).ToString('yyyyMMdd-HHmmss'))
+                Set-Content -LiteralPath $newLog -Value 'new' -Encoding UTF8
+                $rc2 = Invoke-Tool @('-CleanLogs', '-RetainDays', '30', '-LogDir', $script:LogDir)
+                $script:smokeRetain = ($rc2.Code -eq 0) -and (-not (Test-Path -LiteralPath $oldLog)) -and (Test-Path -LiteralPath $newLog)
+            } catch { }
+            # 实测「最后回复」页：后台跟踪结束后回复页应显示假回复内容
+            $script:smokeReply = $script:replyBox.Text.Contains('这是最后一条回复')
             # 实测「自动刷新」计时器：模拟一次在跑状态，等它触发一次；新逻辑下有待执行任务时计时器会慢速常开
             $script:smokeStep = '运行记录自动刷新'
             $script:smokeTickSeen = $false
@@ -1219,7 +1279,7 @@ if ($SmokeTest) {
             $script:dtpTime.Value.ToString('HH:mm:ss'), $script:dtpTime.Text, $script:smokeRegistered, $taggedNow, $script:smokeTailDone, $script:smokeTailText, $script:smokeKept, $taggedNow,
             $script:smokePreCount, $script:smokePrePassed, $script:smokeRunRows
         $progTexts = @($script:lvTasks.Items | ForEach-Object { $_.SubItems[1].Text }) -join '/'
-        $diag += ' | 自动刷新已触发={0} | 触发后计时器已停={1} | 进度列={2} | 单击看日志={3} | 限额快照={4} | 按钮填值={5} | 未读横幅={6} | 唤醒勾选={7}' -f $script:smokeTickSeen, (-not $script:timerRuns.Enabled), $progTexts, $script:smokeLogView, $script:smokeQuota, $script:smokeQuotaFill, $script:lblUnread.Text, $script:chkWake.Checked
+        $diag += ' | 自动刷新已触发={0} | 触发后计时器已停={1} | 进度列={2} | 单击看日志={3} | 限额快照={4} | 按钮填值={5} | 未读横幅={6} | 唤醒勾选={7} | 回复页={8} | 保留清理={9}' -f $script:smokeTickSeen, (-not $script:timerRuns.Enabled), $progTexts, $script:smokeLogView, $script:smokeQuota, $script:smokeQuotaFill, $script:lblUnread.Text, $script:chkWake.Checked, $script:smokeReply, $script:smokeRetain
         Set-Content -LiteralPath ($script:smokeShot + '.txt') -Value $diag -Encoding UTF8
         $form.Close()
     })
