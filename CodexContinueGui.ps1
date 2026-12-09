@@ -78,11 +78,32 @@ function Invoke-Tool([string[]]$Arguments) {
     $p.StandardInput.Close()   # 不给子进程留输入通道，避免它在等待输入时卡住界面
     $errTask = $p.StandardError.ReadToEndAsync()
     $outTask = $p.StandardOutput.ReadToEndAsync()
-    if (-not $p.WaitForExit(45000)) {
-        # 后台调用超时保护：不能让界面一直等下去
-        try { $p.Kill($true) } catch { }
-        Trace ('后台调用超时：' + ($Arguments -join ' '))
-        return [pscustomobject]@{ Out = ''; Err = '后台调用超过 45 秒没有返回，已终止。'; Code = -1 }
+    $deadline = (Get-Date).AddSeconds(45)
+    if ($script:ToolBusy) {
+        # 嵌套调用（消息泵期间计时器触发）：同步等待，不再套一层泵
+        if (-not $p.WaitForExit(45000)) {
+            try { $p.Kill($true) } catch { }
+            Trace ('后台调用超时：' + ($Arguments -join ' '))
+            return [pscustomobject]@{ Out = ''; Err = '后台调用超过 45 秒没有返回，已终止。'; Code = -1 }
+        }
+    } else {
+        # 消息泵等待：子进程在后台跑，界面保持重绘与响应；期间禁用输入防止重入
+        $script:ToolBusy = $true
+        if ($script:form) { $script:form.Enabled = $false }
+        try {
+            while (-not $p.HasExited -and (Get-Date) -lt $deadline) {
+                [System.Windows.Forms.Application]::DoEvents()
+                Start-Sleep -Milliseconds 30
+            }
+            if (-not $p.HasExited) {
+                try { $p.Kill($true) } catch { }
+                Trace ('后台调用超时：' + ($Arguments -join ' '))
+                return [pscustomobject]@{ Out = ''; Err = '后台调用超过 45 秒没有返回，已终止。'; Code = -1 }
+            }
+        } finally {
+            if ($script:form) { $script:form.Enabled = $true }
+            $script:ToolBusy = $false
+        }
     }
     $out = $outTask.Result
     $sw.Stop()
@@ -109,12 +130,25 @@ function Note([string]$Text, [bool]$IsError = $false) {
     Add-Output ($line + "`r`n") $color
 }
 
-function Note-Visible([string]$Text) {
+function Note-Visible([string]$Text, [string]$Title = '限额恢复时间') {
     # 失败反馈必须看得见：写输出 + 系统消息框（冒烟模式不弹窗，避免阻塞）
     Note $Text $true
     if (-not $SmokeTest) {
-        [void][System.Windows.Forms.MessageBox]::Show($script:form, $Text, '限额恢复时间', 'OK', 'Warning')
+        [void][System.Windows.Forms.MessageBox]::Show($script:form, $Text, $Title, 'OK', 'Warning')
     }
+}
+
+function Offer-QuitDesktop([string]$Context) {
+    # 会话被桌面端占用导致报错时，询问是否现在退出桌面端；选是才退出
+    if ($SmokeTest) { return $false }
+    $ask = $Context + "`n`n会话被 Codex 桌面端占用。是否现在退出桌面端？`n退出会丢失桌面端里未发送的输入，并中断其中正在运行的其他任务。"
+    $ans = [System.Windows.Forms.MessageBox]::Show($ask, '退出桌面端？', 'YesNo', 'Warning', 'Button2')
+    if ($ans -ne 'Yes') { return $false }
+    $r = Invoke-Tool @('-QuitDesktop')
+    foreach ($l in (($r.Out + $r.Err) -split "`n")) { if ($l.Trim()) { Note $l.Trim() } }
+    if ($r.Code -ne 0) { Note-Visible ('退出桌面端失败：' + ($r.Out + $r.Err).Trim()) '退出桌面端'; return $false }
+    Note '桌面端已退出，会话占用已释放。'
+    return $true
 }
 
 function Save-Settings {
@@ -123,6 +157,8 @@ function Save-Settings {
             Session = (Get-SelectedSessionId)
             Mode    = $script:ModeMap[[string]$script:cboMode.SelectedItem]
             Message = $script:txtMessage.Text
+            Wake    = [bool]$script:chkWake.Checked
+            LastSeenRun = [string]$script:LastSeenRun
         } | ConvertTo-Json | Set-Content -LiteralPath $script:SettingsPath -Encoding UTF8
     } catch { }
 }
@@ -132,6 +168,8 @@ function Restore-Settings {
         if (-not (Test-Path -LiteralPath $script:SettingsPath)) { return }
         $s = Get-Content -LiteralPath $script:SettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($s.Message) { $script:txtMessage.Text = [string]$s.Message }
+        if ($null -ne $s.Wake) { $script:chkWake.Checked = [bool]$s.Wake }
+        if ($s.LastSeenRun) { $script:LastSeenRun = [string]$s.LastSeenRun }
         if ($s.Mode) {
             foreach ($k in $script:ModeMap.Keys) { if ($script:ModeMap[$k] -eq $s.Mode) { $script:cboMode.SelectedItem = $k; break } }
         }
@@ -428,8 +466,38 @@ function Update-RunStatus {
     }
     $script:runningKeys = $nowKeys
     $script:runningSeen = $true
+    $script:LastRows = $rows
+    Update-UnreadBanner
     Sync-RunTimer
     return $rows
+}
+
+function Update-UnreadBanner {
+    # 顶部横幅：比「上次已读」更新的已结束执行 = 未读结果（通知被吞时的兜底）
+    if (-not $script:lblUnread) { return }
+    $seenTime = [datetime]::MinValue
+    if ($script:LastSeenRun) { $seenTime = Get-RunStartTime $script:LastSeenRun }
+    $unread = $null
+    foreach ($x in $script:LastRows) {
+        if ([string]$x.状态 -eq '运行中') { continue }
+        if ((Get-RunStartTime ([string]$x.日志)) -gt $seenTime) { $unread = $x; break }
+    }
+    $script:UnreadRow = $unread
+    if ($unread) {
+        $script:lblUnread.Text = '未读结果：{0} 「{1}」 {2} — {3}' -f $unread.开始时间, $unread.会话, $unread.状态, $unread.原因
+        $script:lblUnread.ForeColor = if ([string]$unread.状态 -eq '已完成') { [Drawing.Color]::ForestGreen } else { [Drawing.Color]::Firebrick }
+        $btnUnreadView.Enabled = $true; $btnUnreadRetry.Enabled = $true; $btnUnreadIgnore.Enabled = $true
+    } else {
+        $script:lblUnread.Text = '暂无未读执行结果'
+        $script:lblUnread.ForeColor = $script:clrSub
+        $btnUnreadView.Enabled = $false; $btnUnreadRetry.Enabled = $false; $btnUnreadIgnore.Enabled = $false
+    }
+}
+
+function Mark-RunSeen([string]$Log) {
+    $script:LastSeenRun = $Log
+    Save-Settings
+    Update-UnreadBanner
 }
 
 function Sync-RunTimer {
@@ -450,9 +518,10 @@ $script:font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
 $form = New-Object System.Windows.Forms.Form
 $script:form = $form
 $form.Text = 'Codex 定时续跑'
-$form.ClientSize = New-Object System.Drawing.Size(880, 672)
-$form.FormBorderStyle = 'FixedSingle'
-$form.MaximizeBox = $false
+$form.ClientSize = New-Object System.Drawing.Size(880, 720)
+$form.FormBorderStyle = 'Sizable'
+$form.MaximizeBox = $true
+$form.MinimumSize = New-Object System.Drawing.Size(820, 640)
 $form.StartPosition = 'CenterScreen'
 $form.AutoScaleMode = 'None'
 $form.Font = $script:font
@@ -534,8 +603,22 @@ function New-List($Parent, [int]$X, [int]$Y, [int]$W, [int]$H, $Columns) {
     return $lv
 }
 
+# ---- 卡片 0：未读执行结果（通知被专注助手吞掉时的兜底） ----
+$card0 = New-Card 12 40
+$script:lblUnread = New-Control ([System.Windows.Forms.Label]) 12 11 540 20 '暂无未读执行结果' $card0
+$script:lblUnread.ForeColor = $script:clrSub
+$btnUnreadView = New-Control ([System.Windows.Forms.Button]) 566 6 80 28 '查看' $card0
+$btnUnreadRetry = New-Control ([System.Windows.Forms.Button]) 652 6 90 28 '一键重排' $card0
+$btnUnreadIgnore = New-Control ([System.Windows.Forms.Button]) 748 6 88 28 '忽略' $card0
+Style-Button $btnUnreadView; Style-Button $btnUnreadRetry; Style-Button $btnUnreadIgnore
+$btnUnreadView.Enabled = $false; $btnUnreadRetry.Enabled = $false; $btnUnreadIgnore.Enabled = $false
+$script:LastSeenRun = ''
+$script:UnreadRow = $null
+$script:LastRows = @()
+$script:ToolBusy = $false
+
 # ---- 卡片 1：会话（搜索 + 下拉选择） ----
-$card1 = New-Card 12 84
+$card1 = New-Card 60 84
 [void](New-Header $card1 12 12 '会话')
 $script:txtSearch = New-Control ([System.Windows.Forms.TextBox]) 66 8 560 26 '' $card1
 $script:txtSearch.PlaceholderText = '搜索会话名称或 ID'
@@ -548,7 +631,7 @@ $script:lblCount = New-Control ([System.Windows.Forms.Label]) 636 48 200 18 '' $
 $script:lblCount.ForeColor = $script:clrSub
 
 # ---- 卡片 2：执行设置 ----
-$card2 = New-Card 108 150
+$card2 = New-Card 156 150
 [void](New-Header $card2 12 10 '执行设置')
 [void](New-Control ([System.Windows.Forms.Label]) 12 42 40 20 '时间' $card2)
 $script:dtpTime = New-Control ([System.Windows.Forms.DateTimePicker]) 56 38 180 26 '' $card2
@@ -576,10 +659,12 @@ Style-Button $btnSchedule -Primary
 $btnNow = New-Control ([System.Windows.Forms.Button]) 244 108 110 34 '立即执行' $card2
 $btnSelfTest = New-Control ([System.Windows.Forms.Button]) 362 108 150 34 '定时触发测试' $card2
 Style-Button $btnNow; Style-Button $btnSelfTest
-[void](New-Hint $card2 524 116 312 '到点自动执行，电脑需保持开机并登录')
+$script:chkWake = New-Control ([System.Windows.Forms.CheckBox]) 524 126 312 20 '睡眠时唤醒电脑执行（通常需接电源）' $card2
+$script:chkWake.Checked = $true
+[void](New-Hint $card2 524 106 312 '到点自动执行，电脑需保持开机并登录')
 
 # ---- 卡片 3：任务与进度 ----
-$card3 = New-Card 270 162
+$card3 = New-Card 318 162
 [void](New-Header $card3 12 10 '任务与进度')
 [void](New-Hint $card3 116 12 720 '等待中 → 执行中 → 执行完成；执行前 5 分钟自动关闭桌面端，执行完任务自动删除')
 $script:lvTasks = New-List $card3 12 36 824 84 @(
@@ -590,7 +675,7 @@ $btnLogs = New-Control ([System.Windows.Forms.Button]) 248 126 130 28 '打开日
 Style-Button $btnCancel; Style-Button $btnTasks; Style-Button $btnLogs
 
 # ---- 卡片 4：运行记录（上：结果列表；下：所选记录的日志） ----
-$card4 = New-Card 444 216
+$card4 = New-Card 492 216
 [void](New-Header $card4 12 10 '运行记录')
 [void](New-Hint $card4 96 12 420 '蓝=执行中  绿=已完成  红=未成功；双击用记事本打开')
 $btnPreCheck = New-Control ([System.Windows.Forms.Button]) 524 7 190 28 '运行前自检（不耗额度）' $card4
@@ -603,6 +688,32 @@ $btnClearRuns = New-Control ([System.Windows.Forms.Button]) 130 178 110 28 '清�
 $btnShowOut = New-Control ([System.Windows.Forms.Button]) 248 178 110 28 '显示输出' $card4
 Style-Button $btnDelRun; Style-Button $btnClearRuns; Style-Button $btnShowOut
 $script:lblRowHint = New-Hint $card4 366 182 470 '输出窗口：查看所选记录的日志或实时过程'
+
+# 锚定：窗口缩放时输入框/列表横向 stretch，运行记录区纵向 stretch，按钮靠边
+$card0.Anchor = 'Top,Left,Right'
+$card1.Anchor = 'Top,Left,Right'
+$card2.Anchor = 'Top,Left,Right'
+$card3.Anchor = 'Top,Left,Right'
+$card4.Anchor = 'Top,Left,Right,Bottom'
+$script:lblUnread.Anchor = 'Top,Left,Right'
+$btnUnreadView.Anchor = 'Top,Right'
+$btnUnreadRetry.Anchor = 'Top,Right'
+$btnUnreadIgnore.Anchor = 'Top,Right'
+$script:txtSearch.Anchor = 'Top,Left,Right'
+$script:cboSessions.Anchor = 'Top,Left,Right'
+$btnRefresh.Anchor = 'Top,Right'
+$script:lblCount.Anchor = 'Top,Right'
+$script:txtMessage.Anchor = 'Top,Left,Right'
+$script:lblSpan.Anchor = 'Top,Right'
+$script:chkWake.Anchor = 'Top,Right'
+$script:lvTasks.Anchor = 'Top,Left,Right'
+$script:lvRuns.Anchor = 'Top,Left,Right,Bottom'
+$btnPreCheck.Anchor = 'Top,Right'
+$btnRuns.Anchor = 'Top,Right'
+$btnDelRun.Anchor = 'Bottom,Left'
+$btnClearRuns.Anchor = 'Bottom,Left'
+$btnShowOut.Anchor = 'Bottom,Left'
+$script:lblRowHint.Anchor = 'Bottom,Left'
 
 # 按系统 DPI 等比放大整个布局（布局按 96 DPI 设计）：高缩放屏幕上清晰且大小合适
 $sysDpi = [DpiAware.Native]::GetDpiForSystem()
@@ -691,12 +802,27 @@ $btnQuota.Add_Click({
 $script:hSchedule = {
     $vals = Get-FormInputs $true
     if (-not $vals) { return }
+    $script:LastScheduleOk = $false
+    # 同会话已有待执行任务时先询问：同时跑两个续跑会撞锁
+    $id8 = $vals.Id.Substring(0, 8)
+    $rt = Invoke-Tool @('-TasksJson')
+    if ($rt.Code -eq 0 -and $rt.Out.Trim()) {
+        $dup = @(($rt.Out | ConvertFrom-Json) | Where-Object { [string]$_.任务名 -match ('_' + $id8 + '$') })
+        if ($dup.Count -gt 0 -and -not $SmokeTest) {
+            $names = ($dup | ForEach-Object { [string]$_.任务名 }) -join '、'
+            $ans = [System.Windows.Forms.MessageBox]::Show(('该会话已有待执行任务：{0}。' -f $names) + "`n" + '同一会话同时跑两个续跑会撞锁，后到者会失败。仍要登记？', '已有同会话任务', 'YesNo', 'Warning', 'Button2')
+            if ($ans -ne 'Yes') { return }
+        }
+    }
     $script:form.UseWaitCursor = $true
     try {
-        $r = Invoke-Tool @('-Session', $vals.Id, '-At', $vals.At, '-Mode', $vals.Mode, '-Message', $vals.Message)
+        $sargs = @('-Session', $vals.Id, '-At', $vals.At, '-Mode', $vals.Mode, '-Message', $vals.Message)
+        if ($script:chkWake.Checked) { $sargs += '-WakeToRun' }
+        $r = Invoke-Tool $sargs
         if ($r.Code -ne 0) {
             Note ('登记失败：' + ($r.Out + $r.Err).Trim()) $true
         } else {
+            $script:LastScheduleOk = $true
             Note ('已登记：{0} 向会话「{1}」发送「{2}」，时间 {3}。' -f $script:cboMode.Text, (Get-SelectedSessionName), $vals.Message, $vals.At)
             Note '执行前 5 分钟会自动关闭 Codex 桌面端（未发送的输入会丢失，正在运行的其他任务会被中断）。'
             Note '到点后自动执行，电脑需保持开机并登录；执行完任务自动删除，结果看下方运行记录。'
@@ -766,6 +892,12 @@ function Update-NowTail {
             if ($code -eq 3) { Note '运行前自检未通过，没有发送。原因见上方日志。' $true }
             elseif ($code -ne 0) { Note ('后台任务已结束，但没有成功（退出码 {0}）。原因见上方日志。' -f $code) $true }
             else { Note ('后台任务已运行完成（退出码 0）。' -f $code) }
+            # 因桌面端占用而没发送时：询问是否现在退出桌面端
+            if ($code -ne 0 -and $script:nowLog -and (Test-Path -LiteralPath $script:nowLog)) {
+                $lt = ''
+                try { $lt = Get-Content -LiteralPath $script:nowLog -Raw -Encoding UTF8 } catch { }
+                if ($lt -match 'active writer|thread-store conflict|被其他程序占用') { [void](Offer-QuitDesktop '立即执行没有发送') }
+            }
             $last = $script:nowLog -replace '\.log$', '.last-message.txt'
             if (Test-Path -LiteralPath $last) {
                 $text = (Get-Content -LiteralPath $last -Raw -Encoding UTF8)
@@ -839,6 +971,7 @@ $script:timerRuns.Interval = 8000
 $script:timerRuns.Add_Tick({
     $script:timerRuns.Stop()
     if ($SmokeTest) { $script:smokeTickSeen = $true }
+    if ($script:ToolBusy) { return }   # 消息泵期间不嵌套刷新
     try {
         if ($script:anyRunning) { $null = Update-RunStatus }
         Update-TaskList
@@ -851,7 +984,48 @@ $btnRuns.Add_Click({
         if ($rows.Count -eq 0) { Note '还没有执行记录。' } else { Note ('已刷新运行记录，共 {0} 条。' -f $rows.Count) }
     } finally { $script:form.UseWaitCursor = $false }
 })
-$btnPreCheck.Add_Click({ Show-PreCheck })
+$btnPreCheck.Add_Click({
+    $res = Show-PreCheck
+    if ($res -and -not $res.通过) {
+        $lock = @($res.检查项 | Where-Object { $_.名称 -eq '会话占用' -and $_.结果 -eq '不通过' })
+        if ($lock.Count -gt 0 -and (Offer-QuitDesktop '运行前自检未通过')) { $null = Show-PreCheck }
+    }
+})
+$btnUnreadView.Add_Click({
+    if (-not $script:UnreadRow) { return }
+    $log = [string]$script:UnreadRow.日志
+    for ($i = 0; $i -lt $script:lvRuns.Items.Count; $i++) {
+        if ([string]$script:lvRuns.Items[$i].Tag -eq $log) { $script:lvRuns.Items[$i].Selected = $true; break }
+    }
+    Show-OutputWindow
+    Mark-RunSeen $log
+})
+$btnUnreadIgnore.Add_Click({
+    if ($script:UnreadRow) { Mark-RunSeen ([string]$script:UnreadRow.日志) }
+})
+$btnUnreadRetry.Add_Click({
+    # 一键重排：选中未读结果的会话，时间取限额恢复时间（快照有效时）否则 +30 分钟，再走登记逻辑
+    if (-not $script:UnreadRow) { return }
+    $log = [string]$script:UnreadRow.日志
+    $id8 = ''
+    if ([IO.Path]::GetFileName($log) -match '_([0-9a-f]{8})\.log$') { $id8 = $Matches[1] }
+    $hit = @($script:AllRows | Where-Object { $_.ID.StartsWith($id8, [StringComparison]::OrdinalIgnoreCase) }) | Select-Object -First 1
+    if (-not $hit) { Note-Visible '找不到未读结果对应的会话，无法重排。' '一键重排'; return }
+    for ($i = 0; $i -lt $script:cboSessions.Items.Count; $i++) {
+        if ($script:cboSessions.Items[$i].Id -eq $hit.ID) { $script:cboSessions.SelectedIndex = $i; break }
+    }
+    $when = (Get-Date).AddMinutes(30)
+    $rq = Invoke-Tool @('-QuotaJson')
+    if ($rq.Code -eq 0 -and $rq.Out.Trim()) {
+        $q = $rq.Out | ConvertFrom-Json
+        $reset = [DateTimeOffset]::FromUnixTimeSeconds([long]$q.重置epoch).LocalDateTime
+        if ($reset -gt (Get-Date)) { $when = $reset.AddMinutes(5) }
+    }
+    $script:dtpTime.Value = $when.AddSeconds(-$when.Second)
+    Note ('一键重排：会话「{0}」，时间 {1}。' -f $hit.名称, $script:dtpTime.Value.ToString('yyyy-MM-dd HH:mm'))
+    & $script:hSchedule
+    if ($script:LastScheduleOk) { Mark-RunSeen $log }
+})
 $btnShowOut.Add_Click({ Show-OutputWindow })
 $btnDelRun.Add_Click({
     if ($script:lvRuns.SelectedItems.Count -eq 0) { Note '请先在运行记录里选中一条。' $true; return }
@@ -1045,7 +1219,7 @@ if ($SmokeTest) {
             $script:dtpTime.Value.ToString('HH:mm:ss'), $script:dtpTime.Text, $script:smokeRegistered, $taggedNow, $script:smokeTailDone, $script:smokeTailText, $script:smokeKept, $taggedNow,
             $script:smokePreCount, $script:smokePrePassed, $script:smokeRunRows
         $progTexts = @($script:lvTasks.Items | ForEach-Object { $_.SubItems[1].Text }) -join '/'
-        $diag += ' | 自动刷新已触发={0} | 触发后计时器已停={1} | 进度列={2} | 单击看日志={3} | 限额快照={4} | 按钮填值={5}' -f $script:smokeTickSeen, (-not $script:timerRuns.Enabled), $progTexts, $script:smokeLogView, $script:smokeQuota, $script:smokeQuotaFill
+        $diag += ' | 自动刷新已触发={0} | 触发后计时器已停={1} | 进度列={2} | 单击看日志={3} | 限额快照={4} | 按钮填值={5} | 未读横幅={6} | 唤醒勾选={7}' -f $script:smokeTickSeen, (-not $script:timerRuns.Enabled), $progTexts, $script:smokeLogView, $script:smokeQuota, $script:smokeQuotaFill, $script:lblUnread.Text, $script:chkWake.Checked
         Set-Content -LiteralPath ($script:smokeShot + '.txt') -Value $diag -Encoding UTF8
         $form.Close()
     })

@@ -101,6 +101,8 @@ param(
     [switch]$RunsJson,
     [switch]$Quota,
     [switch]$QuotaJson,
+    [switch]$WakeToRun,
+    [switch]$LoadOnly,
     [ValidateSet('Inherit', 'FullAccess', 'WorkspaceWrite', 'ReadOnly')]
     [string]$Mode = 'Inherit',
     [string]$Message = '继续任务',
@@ -393,7 +395,34 @@ function Invoke-PreCheck($sess, [switch]$AssumeDesktopClosed) {
         & $add 'Codex 程序' '不通过' $_.Exception.Message
     }
 
-    $items.Add([pscustomobject]@{ 名称 = '额度'; 结果 = '说明'; 说明 = '额度无法提前检测。额度未恢复时发送会被挡住，结果会显示在运行记录里。' }) | Out-Null
+    $v = Get-QuotaView
+    if ($null -eq $v) {
+        & $add '额度' '说明' '没有限额快照（最近没有 Codex 活动），无法预估；结果会显示在运行记录里。'
+    } else {
+        $base = '快照 {0}：5 小时窗口已用 {1}%（重置 {2}）；周窗口已用 {3}%（重置 {4}）。' -f `
+            $v.Q.快照时间.ToString('MM-dd HH:mm'), $v.Q.已用百分比, $v.Reset.ToString('MM-dd HH:mm'), $v.Q.周已用百分比, $v.WeekReset.ToString('MM-dd HH:mm')
+        if ($v.WeeklyReached) {
+            $fail++; [void]$blocking.Add('周限额已达上限')
+            & $add '额度' '不通过' ($base + ' 周限额已达上限，发送会被挡住，等周窗口重置。')
+        } elseif ($v.PrimaryReached) {
+            $warn++
+            & $add '额度' '警告' ($base + ' 当前处于 5 小时限额中，恢复时间 {0}；执行早于它则发送会被挡住。' -f $v.Reset.ToString('MM-dd HH:mm'))
+        } elseif ($v.Q.周已用百分比 -ge 90) {
+            $warn++
+            & $add '额度' '警告' ($base + ' 周窗口余量不足 10%。')
+        } else {
+            & $add '额度' '说明' $base
+        }
+    }
+
+    $last = Get-LastAssistantText $sess.Rollout
+    if ($last -and (Test-ClosingText $last)) {
+        $warn++
+        $brief = $last.Substring(0, [Math]::Min(60, $last.Length))
+        & $add '会话状态' '警告' ('最后回复疑似收尾（「{0}…」）。任务可能已完成，继续发送会消耗额度。' -f $brief)
+    } else {
+        & $add '会话状态' '说明' '最后回复没有明显收尾迹象。'
+    }
 
     $advice = ''
     if ($fail -gt 0) {
@@ -522,7 +551,7 @@ function Resolve-Pwsh {
     return Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 }
 
-function Register-ContinueTask([string]$Name, [datetime]$When, [string]$ArgLine, [string]$WorkDir, [string]$Description) {
+function Register-ContinueTask([string]$Name, [datetime]$When, [string]$ArgLine, [string]$WorkDir, [string]$Description, [switch]$WakeToRun) {
     Import-TaskModule
     $pwsh = Resolve-Pwsh
     $wscript = Join-Path $env:SystemRoot 'System32\wscript.exe'
@@ -535,8 +564,15 @@ function Register-ContinueTask([string]$Name, [datetime]$When, [string]$ArgLine,
         $action = New-ScheduledTaskAction -Execute $pwsh -Argument ('-WindowStyle Hidden ' + $ArgLine) -WorkingDirectory $WorkDir
     }
     $trigger = New-ScheduledTaskTrigger -Once -At $When
-    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-        -ExecutionTimeLimit (New-TimeSpan -Hours 12) -MultipleInstances IgnoreNew
+    $setArgs = @{
+        StartWhenAvailable        = $true
+        AllowStartIfOnBatteries   = $true
+        DontStopIfGoingOnBatteries = $true
+        ExecutionTimeLimit        = (New-TimeSpan -Hours 12)
+        MultipleInstances         = 'IgnoreNew'
+    }
+    if ($WakeToRun) { $setArgs.WakeToRun = $true }   # 睡眠时唤醒电脑执行（通常需接电源）
+    $settings = New-ScheduledTaskSettingsSet @setArgs
     $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
     $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
     Register-ScheduledTask -TaskName $Name -Action $action -Trigger $trigger -Settings $settings -Principal $principal `
@@ -591,6 +627,16 @@ function Wait-DesktopGone([int]$Seconds) {
     return (@(Get-DesktopLeftovers).Count -eq 0)
 }
 
+function Get-DesktopBusy {
+    # 最近 90 秒内有会话记录写入 = 桌面端可能正在干活
+    $root = Join-Path $script:CodexHome 'sessions'
+    if (-not (Test-Path -LiteralPath $root)) { return $false }
+    $cut = (Get-Date).AddSeconds(-90)
+    $recent = @(Get-ChildItem -LiteralPath $root -Recurse -File -Filter 'rollout-*.jsonl' -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 5)
+    return (@($recent | Where-Object { $_.LastWriteTime -ge $cut }).Count -gt 0)
+}
+
 function Stop-DesktopApp {
     # 关闭 Codex 桌面端以释放它对会话的占用。先请求正常退出，退不出再强制结束。
     # 返回说明文字（每个元素一行）。
@@ -634,18 +680,18 @@ function Stop-DesktopApp {
     return @($lines)
 }
 
-function Register-QuitTask([string]$Name, [datetime]$When, [string]$SessionId, [string]$SessionName) {
+function Register-QuitTask([string]$Name, [datetime]$When, [string]$SessionId, [string]$SessionName, [switch]$WakeToRun) {
     $argLine = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -QuitDesktop -TaskName {1} -Session {2} -LogDir "{3}"' -f `
         $script:SelfPath, $Name, $SessionId, $LogDir
     Register-ContinueTask -Name $Name -When $When -ArgLine $argLine -WorkDir (Split-Path -Parent $script:SelfPath) `
-        -Description ('执行前 {0} 分钟自动关闭 Codex 桌面端 | 会话：{1}' -f $script:QuitLeadMinutes, $SessionName)
+        -Description ('执行前 {0} 分钟自动关闭 Codex 桌面端 | 会话：{1}' -f $script:QuitLeadMinutes, $SessionName) -WakeToRun:$WakeToRun
 }
 
-function Add-QuitTaskFor([string]$RunName, [datetime]$When, [string]$SessionId, [string]$SessionName) {
+function Add-QuitTaskFor([string]$RunName, [datetime]$When, [string]$SessionId, [string]$SessionName, [switch]$WakeToRun) {
     # 登记配套任务；失败只提醒，不影响已经登记好的续跑任务。返回是否在半分钟内就会关闭桌面端
     $quitName = Get-QuitTaskName $RunName
     $quitAt = Get-QuitTime $When
-    Register-QuitTask -Name $quitName -When $quitAt -SessionId $SessionId -SessionName $SessionName
+    Register-QuitTask -Name $quitName -When $quitAt -SessionId $SessionId -SessionName $SessionName -WakeToRun:$WakeToRun
     Say ('  桌面端   : 执行前 {0} 分钟（{1}）自动关闭 Codex 桌面端，释放会话占用。' -f $script:QuitLeadMinutes, $quitAt.ToString('HH:mm')) 'Green'
     # 距执行不足 N 分钟时，关闭时间被提前到「半分钟后」，需要明确告知
     $soon = ($When.AddMinutes(-$script:QuitLeadMinutes) -lt (Get-Date).AddSeconds(30))
@@ -692,10 +738,54 @@ function Format-Span([datetime]$When) {
 function Get-RunFailureReason([string]$Text) {
     if ($Text -match 'already has an active writer|thread-store conflict') { return '会话被桌面端占用（当时桌面端没有完全退出）' }
     if ($Text -match 'Unable to load site|403 Forbidden') { return '网络出口被 OpenAI 拒绝（代理节点被拦）' }
-    if ($Text -match 'usage.?limit|使用上限|limit reached|\b429\b') { return 'Codex 额度已达上限，发送被挡住' }
+    if ($Text -match '(?i)weekly usage limit|weekly limit|week usage limit|usage limit for the week|per-week limit') { return 'Codex 周限额已达上限，等周窗口重置后才会恢复' }
+    if ($Text -match 'usage.?limit|使用上限|limit reached|\b429\b') { return 'Codex 5 小时额度已达上限，发送被挡住' }
+    if ($Text -match '(?i)token expired|invalid token|unauthorized|please log in|login required|\b401\b') { return '登录态失效（认证被拒），请在桌面端重新登录' }
+    if ($Text -match '(?i)timed out|timeout|deadline exceeded') { return '请求超时（网络不稳或代理节点慢）' }
     if ($Text -match 'workspace routing discovery failed|Reconnecting') { return '连不上 OpenAI 服务（代理没开或节点不通）' }
     if ($Text -match 'thread.*not found|No thread found|No session found') { return '找不到这个会话' }
     return 'Codex 异常退出，详见日志'
+}
+
+function Get-LastAssistantText([string]$Rollout) {
+    # 取会话最后一条助手回复文本，用于判断任务是否已经收尾
+    try {
+        $fs = New-Object IO.FileStream($Rollout, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        if ($fs.Length -gt 256KB) { [void]$fs.Seek(-256KB, [IO.SeekOrigin]::End) }
+        $sr = New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8)
+        $text = $sr.ReadToEnd(); $sr.Dispose(); $fs.Dispose()
+        $lines = $text -split "`n"
+        for ($i = $lines.Count - 1; $i -ge 0; $i--) {
+            $l = $lines[$i].Trim()
+            if ($l -notmatch '"role"\s*:\s*"assistant"') { continue }
+            $o = $null
+            try { $o = $l | ConvertFrom-Json } catch { continue }
+            $t = ''
+            foreach ($c in @($o.payload.content)) { if ($c.text) { $t += [string]$c.text } }
+            if ($t.Trim()) { return $t.Trim() }
+        }
+    } catch { }
+    return ''
+}
+
+function Test-ClosingText([string]$Text) {
+    return ($Text -match '已完成|全部完成|任务完成|已交付|综上|总结如下|随时告诉我|如果还有|希望这能帮|(?i)\b(done|completed|all set|let me know)\b')
+}
+
+function Get-QuotaView {
+    # 限额快照 + 换算好的本地重置时间 + 是否正处于限额中（重置时间已过视为已恢复）
+    $q = Get-QuotaSnapshot
+    if ($null -eq $q) { return $null }
+    $now = Get-Date
+    $reset = [DateTimeOffset]::FromUnixTimeSeconds([long]$q.重置epoch).LocalDateTime
+    $weekReset = [DateTimeOffset]::FromUnixTimeSeconds([long]$q.周重置epoch).LocalDateTime
+    return [pscustomobject]@{
+        Q             = $q
+        Reset         = $reset
+        WeekReset     = $weekReset
+        PrimaryReached = ([bool]$q.达到限额 -and $reset -gt $now)
+        WeeklyReached  = ($q.周已用百分比 -ge 100 -and $weekReset -gt $now)
+    }
 }
 
 function Get-RunRows([int]$Count = 8) {
@@ -847,10 +937,16 @@ function Invoke-Schedule {
     $modeInfo = Resolve-Mode $Mode $ctx
     $exe = Resolve-CodexExe
     $name = $script:TaskPrefix + $when.ToString('yyyyMMdd_HHmm') + '_' + $sess.Id.Substring(0, 8)
+    # 同一会话已有待执行任务时提醒：同时跑两个续跑会撞会话锁，后到者会失败
+    $dup = @(Get-TaskRows | Where-Object { $_.任务名 -match ('_' + $sess.Id.Substring(0, 8) + '$') })
+    if ($dup.Count -gt 0) {
+        Say ('  [警告] 该会话已有待执行任务：{0}。同一会话同时跑两个续跑会撞锁，后到者会失败。' -f (($dup | ForEach-Object { $_.任务名 }) -join '、')) 'Yellow'
+    }
     $argLine = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Run -TaskName {1} -Session {2} -Message "{3}" -Mode {4} -LogDir "{5}"' -f `
         $script:SelfPath, $name, $sess.Id, $Message, $Mode, $LogDir
+    if ($WakeToRun) { $argLine += ' -WakeToRun' }
     Register-ContinueTask -Name $name -When $when -ArgLine $argLine -WorkDir $ctx.Cwd `
-        -Description ('{0} | 会话：{1}' -f $Message, $sess.Name)
+        -Description ('{0} | 会话：{1}' -f $Message, $sess.Name) -WakeToRun:$WakeToRun
 
     Say '已登记一次性定时任务（执行完成后自动删除）：' 'Green'
     Say ('  会话     : {0}' -f $sess.Name)
@@ -860,9 +956,16 @@ function Invoke-Schedule {
     Say ('  工作目录 : {0}' -f $ctx.Cwd)
     Say ('  计划任务 : {0}' -f $name)
     try {
-        Add-QuitTaskFor -RunName $name -When $when -SessionId $sess.Id -SessionName $sess.Name
+        Add-QuitTaskFor -RunName $name -When $when -SessionId $sess.Id -SessionName $sess.Name -WakeToRun:$WakeToRun
     } catch {
         Say ('  [警告] 未能登记「自动关闭桌面端」的配套任务：{0}' -f $_.Exception.Message) 'Yellow'
+    }
+    $v = Get-QuotaView
+    if ($v) {
+        Say ('  额度快照 : 5 小时已用 {0}%（重置 {1}）；周已用 {2}%（重置 {3}）' -f `
+            $v.Q.已用百分比, $v.Reset.ToString('MM-dd HH:mm'), $v.Q.周已用百分比, $v.WeekReset.ToString('MM-dd HH:mm')) 'Cyan'
+        if ($v.WeeklyReached) { Say '  [警告] 周限额已达上限，到点发送会被挡住，等周窗口重置后再登记。' 'Yellow' }
+        elseif ($v.PrimaryReached) { Say ('  [警告] 当前处于 5 小时限额中，恢复时间 {0}；执行时间早于它则发送会被挡住。' -f $v.Reset.ToString('MM-dd HH:mm')) 'Yellow' }
     }
     Say ('  日志目录 : {0}' -f $LogDir)
     Say '  到点后将执行官方命令：' 'Cyan'
@@ -878,7 +981,21 @@ function Invoke-Quit {
     $lines = New-Object System.Collections.ArrayList
     [void]$lines.Add(('{0} 自动关闭 Codex 桌面端（计划任务：{1}）' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $TaskName))
     $code = 0
+    $forcedBusy = $false
     try {
+        # 计划任务路径：桌面端若正在活动，先等它空闲（最多等到执行前 1 分钟），减少打断用户工作的概率
+        if ($TaskName -and (Get-DesktopBusy)) {
+            [void]$lines.Add('检测到桌面端最近 90 秒内仍在活动，先等它空闲（最多等到执行前 1 分钟）。')
+            $deadline = (Get-Date).AddMinutes(4)
+            $waited = 0
+            while ((Get-DesktopBusy) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 5; $waited += 5 }
+            if (Get-DesktopBusy) {
+                $forcedBusy = $true
+                [void]$lines.Add('等待超时，桌面端仍在活动，按计划强制关闭（其中未发送的输入会丢失）。')
+            } else {
+                [void]$lines.Add(('桌面端已空闲（等待 {0} 秒），现在关闭。' -f $waited))
+            }
+        }
         foreach ($l in (Stop-DesktopApp)) { [void]$lines.Add($l) }
         # 关闭后核对目标会话是否已不被占用
         if ($Session) {
@@ -900,6 +1017,7 @@ function Invoke-Quit {
     }
     foreach ($l in $lines) { Say $l 'Gray' }
     Say ('日志：{0}' -f $log)
+    if ($forcedBusy) { Send-Notification 'Codex 桌面端被强制关闭' '关闭时桌面端仍在活动，未发送的输入已丢失，其中正在运行的其他任务被中断。' }
     if ($code -ne 0) { exit 1 }
     exit 0
 }
@@ -923,7 +1041,9 @@ function Invoke-AddQuit {
     }
     $sess = Resolve-Session $sid
     $quitAt = Get-QuitTime $next
-    Register-QuitTask -Name $quitName -When $quitAt -SessionId $sess.Id -SessionName $sess.Name
+    $wake = $false
+    try { $wake = [bool]$t.Settings.WakeToRun } catch { }
+    Register-QuitTask -Name $quitName -When $quitAt -SessionId $sess.Id -SessionName $sess.Name -WakeToRun:$wake
     Say ('已补上配套任务：{0}' -f $quitName) 'Green'
     Say ('  将在 {0} 关闭 Codex 桌面端（续跑任务 {1} 执行）。' -f $quitAt.ToString('yyyy-MM-dd HH:mm'), $next.ToString('HH:mm'))
     Say '取消续跑任务时，这个配套任务会一起取消。'
@@ -969,7 +1089,7 @@ function Invoke-Runner {
 function Get-QuotaSnapshot {
     # 服务端每轮都会把 rate_limits 快照写进会话记录（token_count 事件）。
     # 取最近活动的 10 个记录文件里各自最后一条快照中时间戳最新的那条。
-    $dir = Join-Path $env:USERPROFILE '.codex\sessions'
+    $dir = Join-Path $script:CodexHome 'sessions'
     if (-not (Test-Path -LiteralPath $dir)) { return $null }
     $files = @(Get-ChildItem -LiteralPath $dir -Recurse -Filter 'rollout-*.jsonl' -File -ErrorAction SilentlyContinue |
         Sort-Object LastWriteTime -Descending | Select-Object -First 10)
@@ -1051,6 +1171,7 @@ function Invoke-SelfTest {
 }
 
 # ---------------------------------------------------------------- 入口
+if ($LoadOnly) { return }   # 供测试 dot-source 加载函数，不执行任何模式
 try {
     if ($Ping) { Invoke-Ping }
     elseif ($Run) { Invoke-Runner }

@@ -20,7 +20,7 @@ Double-click `打开界面.vbs` (the file name means "Open interface"):
 2. Set the time. 「限额恢复时间」 (Limit reset time) fills in the reset time of the current 5-hour limit window (+5 minute buffer), read from the rate-limit snapshot left by the most recent local Codex activity; the +30 min / +1 h / +5 h shortcuts are also available.
 3. Click 「登记定时任务」 (Schedule task). You can close the window afterwards.
 
-The task is registered in Windows Task Scheduler and runs in the background with no window. Threads opened in the desktop app stay locked by it, so the **Codex desktop app is closed automatically 5 minutes before the run**. The task list shows live progress (Waiting → Running → Finished); after a run the task is removed automatically while its result stays in the list and under 「运行记录」 (Run history). Full logs are written to `logs\`. A Windows notification is sent when a run ends (finished / failed / not sent), so you know the result even with the window closed. Click a run-history row or 「显示输出」 (Show output) to view logs and live output in the output window; rows can be deleted individually or cleared. The interface is single-instance and remembers the last thread, permission mode and prompt.
+The task is registered in Windows Task Scheduler and runs in the background with no window. Threads opened in the desktop app stay locked by it, so the **Codex desktop app is closed automatically 5 minutes before the run** (if it is still active at that moment, the tool waits for it to go idle, up to 1 minute before the run). The task list shows live progress (Waiting → Running → Finished); after a run the task is removed automatically while its result stays in the list and under 「运行记录」 (Run history). Full logs are written to `logs\`. A Windows notification is sent when a run ends (finished / failed / not sent); if focus assist swallows it, an unread-result banner at the top of the window offers one-click rescheduling. When a run fails because the desktop app holds the thread lock, you are asked whether to quit the desktop app now. Failure reasons distinguish the 5-hour limit, the weekly limit, expired login, blocked network egress and timeouts. An optional checkbox wakes the PC from sleep for the run. Click a run-history row or 「显示输出」 (Show output) to view logs and live output in the output window; rows can be deleted individually or cleared. The interface is single-instance and remembers the last thread, permission mode and prompt.
 
 The default prompt is 「继续任务」, which means "continue the task".
 
@@ -38,6 +38,7 @@ Run in PowerShell 7:
 | Pre-flight check (no quota used) | `.\Invoke-CodexContinue.ps1 -PreCheck -Session "thread name"` |
 | Show run history | `.\Invoke-CodexContinue.ps1 -Runs` |
 | Show limit snapshot and reset time | `.\Invoke-CodexContinue.ps1 -Quota` |
+| Unit tests | `pwsh -NoProfile -File Tests.ps1` |
 
 `-Session` accepts a thread ID or a thread name. Messages and labels inside the app are in Chinese.
 
