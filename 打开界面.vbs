@@ -1,11 +1,11 @@
-' Open the CodexContinueGui.ps1 window without showing a console box.
-Dim sh, fso, pwsh, scriptDir, i, cmd
+' Open the CodexContinueGui window without a console box, via the module
+' launcher exe (a unique process name used to detect the running state).
+Dim sh, fso, scriptDir, exe, i, cmd
 Set sh = CreateObject("WScript.Shell")
 Set fso = CreateObject("Scripting.FileSystemObject")
 scriptDir = fso.GetParentFolderName(WScript.ScriptFullName)
-pwsh = sh.ExpandEnvironmentStrings("%LOCALAPPDATA%") & "\Microsoft\WindowsApps\pwsh.exe"
-If Not fso.FileExists(pwsh) Then pwsh = "pwsh.exe"
-cmd = """" & pwsh & """ -NoProfile -ExecutionPolicy Bypass -File """ & scriptDir & "\CodexContinueGui.ps1"""
+exe = scriptDir & "\CodexContinueGui.exe"
+cmd = """" & exe & """"
 For i = 0 To WScript.Arguments.Count - 1
     cmd = cmd & " " & Q(WScript.Arguments(i))
 Next

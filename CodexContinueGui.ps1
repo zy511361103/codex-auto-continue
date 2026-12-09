@@ -520,6 +520,8 @@ $script:font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
 $form = New-Object System.Windows.Forms.Form
 $script:form = $form
 $form.Text = 'Codex 定时续跑'
+$script:moduleIco = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'app.ico'
+if (Test-Path -LiteralPath $script:moduleIco) { $form.Icon = New-Object System.Drawing.Icon($script:moduleIco) }
 $form.ClientSize = New-Object System.Drawing.Size(880, 720)
 $form.FormBorderStyle = 'Sizable'
 $form.MaximizeBox = $true
@@ -733,6 +735,7 @@ if ($sysDpi -gt 96) {
 # 输出窗口：平时隐藏；点「显示输出」或单击一条运行记录时打开
 $formOut = New-Object System.Windows.Forms.Form
 $formOut.Text = '执行输出'
+if ($script:moduleIco -and (Test-Path -LiteralPath $script:moduleIco)) { $formOut.Icon = New-Object System.Drawing.Icon($script:moduleIco) }
 $formOut.ClientSize = New-Object System.Drawing.Size(860, 560)
 $formOut.StartPosition = 'CenterParent'
 $formOut.Font = $script:font
