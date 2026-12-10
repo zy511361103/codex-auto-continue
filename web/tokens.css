@@ -1,0 +1,35 @@
+/* UI tokens v2.0 (copied from the host design system).
+   Copy this file into a module's own web directory when the module must also run standalone. */
+:root {
+  color-scheme: dark;
+  --bg: #0e0d0c;
+  --panel: #181614;
+  --panel-2: #211e1b;
+  --text: #f8f3ea;
+  --muted: #9d958c;
+  --line: rgba(255, 255, 255, .09);
+  --honey: #f2b95f;
+  --fur: #9a6037;
+  --fur-dark: #52301f;
+  --lime: #bede77;
+  --cyan: #63c9d7;
+  --violet: #a994ee;
+  --danger: #ee8790;
+  --radius-card: 20px;
+  --radius-control: 10px;
+  --shadow-card: 0 18px 46px rgba(0, 0, 0, .12);
+  --focus: 0 0 0 3px rgba(242, 185, 95, .20);
+  --font-ui: "Segoe UI", "Microsoft YaHei UI", sans-serif;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; min-width: 320px; background: var(--bg); color: var(--text); font-family: var(--font-ui); }
+button, input, select, textarea { font: inherit; }
+button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visible {
+  outline: none;
+  box-shadow: var(--focus);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+}

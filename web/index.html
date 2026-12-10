@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Codex 定时续跑</title>
+<link rel="stylesheet" href="/tokens.css">
+<style>
+  body { padding: 20px 16px 48px; }
+  .wrap { max-width: 1180px; margin: 0 auto; }
+  header { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+  h1 { font-size: 22px; margin: 0; }
+  #status { color: var(--muted); font-size: 13px; }
+  #status.busy { color: var(--cyan); }
+  #status.bad { color: var(--danger); }
+  .banner { display: none; align-items: center; gap: 10px; flex-wrap: wrap;
+    background: var(--panel-2); border: 1px solid var(--honey); border-radius: var(--radius-card);
+    padding: 12px 16px; margin-bottom: 12px; }
+  .banner.show { display: flex; }
+  .banner .txt { color: var(--honey); }
+  .grid { display: grid; grid-template-columns: 400px 1fr; gap: 16px; align-items: start; }
+  @media (max-width: 980px) { .grid { grid-template-columns: 1fr; } }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-card);
+    box-shadow: var(--shadow-card); padding: 16px; margin-bottom: 16px; }
+  .card h2 { font-size: 15px; margin: 0 0 12px; color: var(--honey); }
+  label { display: block; font-size: 13px; color: var(--muted); margin: 10px 0 4px; }
+  input, select, textarea { width: 100%; background: var(--panel-2); color: var(--text);
+    border: 1px solid var(--line); border-radius: var(--radius-control); padding: 9px 10px; min-height: 40px; }
+  textarea { min-height: 64px; resize: vertical; }
+  input[type=checkbox] { width: auto; min-height: 0; margin-right: 6px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .row > * { flex: 0 0 auto; }
+  .row .grow { flex: 1 1 120px; }
+  button { background: var(--panel-2); color: var(--text); border: 1px solid var(--line);
+    border-radius: var(--radius-control); padding: 9px 14px; min-height: 40px; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 6px; }
+  button:hover { border-color: var(--honey); }
+  button.primary { background: var(--honey); color: #241a0c; border-color: var(--honey); font-weight: 600; }
+  button.danger { color: var(--danger); }
+  button.small { padding: 5px 10px; min-height: 32px; font-size: 13px; }
+  button svg { width: 15px; height: 15px; fill: currentColor; flex: 0 0 auto; }
+  .hint { font-size: 12px; color: var(--muted); margin-top: 8px; line-height: 1.6; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 500; white-space: nowrap; }
+  td.wrapcell { word-break: break-all; }
+  .tablebox { overflow-x: auto; }
+  .st-ok { color: var(--lime); } .st-run { color: var(--cyan); } .st-warn { color: var(--honey); } .st-bad { color: var(--danger); }
+  #preOut { margin-top: 10px; font-size: 13px; line-height: 1.7; white-space: pre-wrap; }
+  .offer { display: none; margin-top: 10px; padding: 10px 12px; border: 1px solid var(--danger);
+    border-radius: var(--radius-control); font-size: 13px; }
+  .offer.show { display: block; }
+  .tabs { display: flex; gap: 8px; margin-bottom: 10px; }
+  .tabs button[aria-selected=true] { border-color: var(--honey); color: var(--honey); }
+  pre { background: var(--panel-2); border: 1px solid var(--line); border-radius: var(--radius-control);
+    padding: 12px; max-height: 420px; overflow: auto; font-size: 12px; line-height: 1.6;
+    white-space: pre-wrap; word-break: break-all; margin: 0; }
+  .empty { color: var(--muted); font-size: 13px; padding: 8px 0; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Codex 定时续跑</h1>
+    <span id="status" aria-live="polite">加载中…</span>
+  </header>
+
+  <div class="banner" id="unread" role="status">
+    <span class="txt" id="unreadTxt"></span>
+    <button class="small" id="unreadView">查看</button>
+    <button class="small" id="unreadResched">一键重排</button>
+    <button class="small" id="unreadIgnore">忽略</button>
+  </div>
+
+  <div class="grid">
+    <div>
+      <section class="card" aria-label="登记续跑">
+        <h2>登记续跑</h2>
+        <label for="sessionFilter">会话搜索</label>
+        <input id="sessionFilter" type="search" placeholder="输入名称过滤下拉框">
+        <label for="session">会话</label>
+        <select id="session"></select>
+        <label for="at">执行时间</label>
+        <input id="at" type="datetime-local">
+        <div class="row" style="margin-top:8px">
+          <button class="small" id="quotaBtn">限额恢复时间</button>
+          <button class="small" data-add="30">+30 分钟</button>
+          <button class="small" data-add="60">+1 小时</button>
+          <button class="small" data-add="300">+5 小时</button>
+        </div>
+        <label for="mode">续跑权限</label>
+        <select id="mode">
+          <option value="Inherit">沿用会话上次权限</option>
+          <option value="FullAccess">完全访问</option>
+          <option value="WorkspaceWrite">工作区写入</option>
+          <option value="ReadOnly">只读</option>
+        </select>
+        <label for="message">提示词</label>
+        <textarea id="message">继续任务</textarea>
+        <label class="row" style="margin-top:12px"><input type="checkbox" id="wake" checked>睡眠时唤醒电脑执行</label>
+        <label for="retain">日志保留天数</label>
+        <input id="retain" type="number" min="1" max="365" value="30">
+        <div class="row" style="margin-top:14px">
+          <button class="primary" id="register">登记定时任务</button>
+          <button id="precheck">运行前自检</button>
+          <button id="now">立即执行</button>
+        </div>
+        <div id="preOut" aria-live="polite"></div>
+        <div class="offer" id="offerQuit">
+          会话仍被 Codex 桌面端占用。是否现在退出桌面端释放占用？
+          <div class="row" style="margin-top:8px">
+            <button class="small danger" id="quitYes">退出桌面端</button>
+            <button class="small" id="quitNo">暂不</button>
+          </div>
+        </div>
+        <p class="hint">到点后台执行、不弹窗口；执行前 5 分钟自动关闭桌面端（若仍活动会先等空闲）。任务执行完自动删除，结果留在运行记录。</p>
+      </section>
+    </div>
+
+    <div>
+      <section class="card" aria-label="待执行任务">
+        <h2>待执行任务</h2>
+        <div class="tablebox">
+          <table>
+            <thead><tr><th>任务</th><th>进度</th><th>触发时间</th><th>操作</th></tr></thead>
+            <tbody id="taskRows"></tbody>
+          </table>
+        </div>
+        <div class="empty" id="taskEmpty">没有待执行的续跑任务。</div>
+      </section>
+
+      <section class="card" aria-label="运行记录">
+        <h2 class="row" style="justify-content:space-between">运行记录
+          <button class="small danger" id="clearRuns">清空记录</button>
+        </h2>
+        <div class="tablebox">
+          <table>
+            <thead><tr><th>开始</th><th>会话</th><th>状态</th><th>原因</th><th>操作</th></tr></thead>
+            <tbody id="runRows"></tbody>
+          </table>
+        </div>
+        <div class="empty" id="runEmpty">还没有执行记录。</div>
+      </section>
+
+      <section class="card" id="outCard" aria-label="执行输出" hidden>
+        <h2 class="row" style="justify-content:space-between">执行输出
+          <button class="small" id="outClose">收起</button>
+        </h2>
+        <div class="tabs" role="tablist">
+          <button class="small" id="tabLog" role="tab" aria-selected="true">执行日志</button>
+          <button class="small" id="tabReply" role="tab" aria-selected="false">最后回复</button>
+        </div>
+        <pre id="outLog" role="tabpanel"></pre>
+        <pre id="outReply" role="tabpanel" hidden></pre>
+      </section>
+    </div>
+  </div>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>

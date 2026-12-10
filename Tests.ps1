@@ -107,6 +107,13 @@ Assert (-not (Test-Path -LiteralPath $old)) '超期日志已删'
 Assert (-not (Test-Path -LiteralPath $oldLast)) '对应回复一并删除'
 Assert (Test-Path -LiteralPath $new) '新日志保留'
 
+Write-Host '== StateJson 聚合 =='
+$sj = & pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'Invoke-CodexContinue.ps1') -StateJson -LogDir $ld | ConvertFrom-Json
+Assert ($null -ne $sj.PSObject.Properties['会话']) 'StateJson 含会话'
+Assert ($null -ne $sj.PSObject.Properties['任务']) 'StateJson 含任务'
+Assert (@($sj.记录).Count -ge 1) 'StateJson 含运行记录'
+Assert ($null -ne $sj.PSObject.Properties['限额']) 'StateJson 含限额字段'
+
 Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host ''
 if ($script:failures.Count -gt 0) {

@@ -101,6 +101,7 @@ param(
     [switch]$RunsJson,
     [switch]$Quota,
     [switch]$QuotaJson,
+    [switch]$StateJson,
     [switch]$WakeToRun,
     [switch]$LoadOnly,
     [switch]$CleanLogs,
@@ -1239,6 +1240,27 @@ try {
         $n = Remove-ExpiredLogs $LogDir $RetainDays
         Say ('已清理 {0} 个超期日志文件（保留 {1} 天）。' -f $n, $RetainDays)
         exit 0
+    }
+    elseif ($StateJson) {
+        # 供 Web 界面一次取齐：会话、任务、运行记录、限额快照
+        $q = Get-QuotaSnapshot
+        $qo = $null
+        if ($null -ne $q) {
+            $reset = [DateTimeOffset]::FromUnixTimeSeconds([long]$q.重置epoch).LocalDateTime
+            $weekReset = [DateTimeOffset]::FromUnixTimeSeconds([long]$q.周重置epoch).LocalDateTime
+            $qo = [pscustomobject]@{
+                快照时间     = $q.快照时间.ToString('yyyy-MM-dd HH:mm:ss')
+                已用百分比   = $q.已用百分比
+                重置时间     = $reset.ToString('yyyy-MM-dd HH:mm:ss')
+                重置epoch    = [long]$q.重置epoch
+                周已用百分比 = $q.周已用百分比
+                周重置时间   = $weekReset.ToString('yyyy-MM-dd HH:mm:ss')
+                达到限额     = [bool]$q.达到限额
+            }
+        }
+        ConvertTo-Json -InputObject ([pscustomobject]@{
+            会话 = @(Get-SessionRows $Top); 任务 = @(Get-TaskRows); 记录 = @(Get-RunRows); 限额 = $qo
+        }) -Compress -Depth 5
     }
     elseif ($Runs -or $RunsJson) {
         if ($RunsJson) { ConvertTo-Json -InputObject @(Get-RunRows) -Compress -Depth 3 } else { Show-Runs }
